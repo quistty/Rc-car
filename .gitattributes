@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+*.SLDPRT filter=lfs diff=lfs merge=lfs -text lockable
+*SLDPRT filter=lfs diff=lfs merge=lfs -text lockable
+*SLDASM filter=lfs diff=lfs merge=lfs -text lockable
+*.SLDDRW filter=lfs diff=lfs merge=lfs -text lockable
