@@ -3,6 +3,14 @@
 A WPF/C# graphical client for a single existing Git repository using Git LFS locks.
 No custom server, database, search, sorting, or preview.
 
+## Run from a clone on Windows x64
+
+Install Git for Windows with Git LFS enabled before cloning. Open
+`GitVault\bin\Standalone\GitVault.exe` from the repository root. The executable
+includes .NET. If you cloned before enabling LFS, close GitVault and run
+`git lfs pull` in the repository to download the executable and CAD files.
+Use your own GitHub account for lock ownership.
+
 ## Build on Windows
 Install Git for Windows (including Git LFS) and .NET 10 SDK. GitVault runs Git
 in the background and uses existing Git Credential Manager sign-ins.
@@ -10,8 +18,7 @@ Open PowerShell in this project's folder and run:
 
     powershell -ExecutionPolicy Bypass -File .\Build.ps1
 
-Run the published GitVault.exe in the indicated publish folder. The executable
-includes .NET; Git and Git LFS remain separately installed prerequisites.
+Build.ps1 publishes to the same standalone path tracked by Git LFS.
 
 ## Set up
 1. Start GitVault and enter the repository root, Git executable (git if on PATH),

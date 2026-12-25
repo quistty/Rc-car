@@ -1,2 +1,5 @@
-bin/
-obj/
+/bin/*
+!/bin/Standalone/
+/bin/Standalone/*
+!/bin/Standalone/GitVault.exe
+/obj/
