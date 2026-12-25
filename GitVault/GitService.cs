@@ -1,0 +1,235 @@
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+
+namespace GitVault;
+public sealed record VaultSettings(string Repository, string Git, string Remote, string Branch, string Extensions)
+{
+    public static VaultSettings Default => new("", "git", "origin", "main", ".SLDPRT;.SLDASM;.SLDDRW");
+    public string[] LockExtensions => Extensions.Split(';', StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries)
+        .Select(e => e.StartsWith('.') ? e : "." + e).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    public bool Lockable(string p) => LockExtensions.Contains(Path.GetExtension(p), StringComparer.OrdinalIgnoreCase);
+}
+public sealed record LockInfo(string Path, string Owner, string At, bool Mine);
+public sealed record Revision(int Number, string Author, string Date, string Hash, string Path);
+public sealed record FileRow(string Path, string Name, string Status, string Color, string Owner, string LockedAt, string Versions, string Type, string Size, string Modified, bool Exists, bool Tracked, bool Mine, bool Other, bool Lockable, bool RemoteCurrent);
+public sealed class GitService(VaultSettings s)
+{
+    public VaultSettings Settings => s;
+    public string Upstream => $"refs/remotes/{s.Remote}/{s.Branch}";
+    public string Abs(string p) {
+        string root = Path.GetFullPath(s.Repository).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        string target = Path.GetFullPath(Path.Combine(root,p.Replace('/',Path.DirectorySeparatorChar)));
+        if (!target.StartsWith(root,StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Invalid path.");
+        return target;
+    }
+    public async Task<byte[]> Raw(string[] args, byte[]? input = null, bool allowFail = false) {
+        var p = new Process { StartInfo = new ProcessStartInfo(s.Git) { WorkingDirectory=s.Repository, UseShellExecute=false, CreateNoWindow=true, RedirectStandardOutput=true, RedirectStandardError=true, RedirectStandardInput=true } };
+        foreach (var a in args) p.StartInfo.ArgumentList.Add(a);
+        p.StartInfo.Environment["GIT_TERMINAL_PROMPT"]="0";
+        p.StartInfo.Environment["GIT_LITERAL_PATHSPECS"]="1";
+        p.StartInfo.Environment["LC_ALL"]="C";
+        p.StartInfo.Environment["GIT_LFS_SKIP_SMUDGE"]="0";
+        if (!p.Start()) throw new InvalidOperationException("Unable to start Git.");
+        using(p) {
+            using var output = new MemoryStream();
+            var read = p.StandardOutput.BaseStream.CopyToAsync(output);
+            var error = p.StandardError.ReadToEndAsync();
+            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+            try {
+                if (input is not null) await p.StandardInput.BaseStream.WriteAsync(input.AsMemory(),cts.Token);
+                p.StandardInput.Close();
+                await p.WaitForExitAsync(cts.Token);
+                await read;
+                var err = await error;
+                if(p.ExitCode!=0 && !allowFail) throw new InvalidOperationException($"git {string.Join(' ',args.Take(2))}: {err.Trim()}");
+                return output.ToArray();
+            } catch(OperationCanceledException) { try { p.Kill(true); } catch {} throw new InvalidOperationException("Git operation timed out. Refresh before retrying."); }
+        }
+    }
+    public async Task<string> Run(params string[] args) => Encoding.UTF8.GetString(await Raw(args));
+    static string[] Split0(string t) => t.Split('\0',StringSplitOptions.RemoveEmptyEntries);
+    public async Task Validate() {
+        if(s.Remote.StartsWith("-")||s.Branch.StartsWith("-")||s.Remote.Contains(' ')) throw new InvalidOperationException("Invalid remote or branch.");
+        var root = (await Run("rev-parse","--show-toplevel")).Trim();
+        if(!string.Equals(Path.GetFullPath(root).TrimEnd('\\','/'),Path.GetFullPath(s.Repository).TrimEnd('\\','/'),StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Select the root directory of the Git repository.");
+        if((await Run("branch","--show-current")).Trim()!=s.Branch) throw new InvalidOperationException($"Switch to the {s.Branch} branch in Git before continuing. Your current branch has been left in place.");
+        await Run("remote","get-url",s.Remote);
+        await Run("lfs","version");
+    }
+    public async Task Fetch() { await Validate(); await Run("fetch","--no-tags",s.Remote,$"refs/heads/{s.Branch}:{Upstream}"); await Run("rev-parse","--verify",Upstream); }
+    public async Task Latest() {
+        await Fetch();
+        var target = (await Run("rev-parse","--verify",Upstream)).Trim();
+        if ((await Run("rev-parse","HEAD")).Trim() == target) return;
+
+        // Git checks the index and working tree for collisions before a fast-forward.
+        await Run("merge","--ff-only","--no-autostash","--no-overwrite-ignore",target);
+    }
+    public async Task<Dictionary<string,LockInfo>> Locks() {
+        var json = await Run("lfs","locks","--verify","--json","--remote",s.Remote);
+        using var doc=JsonDocument.Parse(json);
+        var result=new Dictionary<string,LockInfo>(StringComparer.Ordinal);
+        void Add(JsonElement array,bool mine) { foreach(var row in array.EnumerateArray()) {
+            var path=row.GetProperty("path").GetString()!;
+            var owner=row.TryGetProperty("owner",out var o)&&o.ValueKind==JsonValueKind.Object&&o.TryGetProperty("name",out var name)?name.GetString()??"Unknown":"Unknown";
+            var at=row.TryGetProperty("locked_at",out var date)?date.GetString()??"":"";
+            result[path]=new(path,owner,DateTimeOffset.TryParse(at,out var dt)?dt.LocalDateTime.ToString("yyyy-MM-dd HH:mm"):at,mine);
+        }}
+        if(!doc.RootElement.TryGetProperty("ours",out var ours)||!doc.RootElement.TryGetProperty("theirs",out var theirs)) throw new InvalidOperationException("The server did not return verified lock ownership. Editing is disabled.");
+        if(ours.ValueKind==JsonValueKind.Array) Add(ours,true);
+        if(theirs.ValueKind==JsonValueKind.Array) Add(theirs,false);
+        return result;
+    }
+    async Task<string> ObjectAt(string rev,string path) {
+        var output=await Run("ls-tree","-z",rev,"--",path);
+        var first=Split0(output).FirstOrDefault();
+        return first?.Split('\t')[0].Split(' ').Last()??"";
+    }
+    async Task<int> Count(string rev,string p) => int.Parse((await Run("rev-list","--count",rev,"--",p)).Trim());
+    public async Task<List<FileRow>> List() {
+        var locks=await Locks();
+        var tracked=Split0(await Run("ls-files","-z")).ToHashSet(StringComparer.Ordinal);
+        var others=Split0(await Run("ls-files","--others","--exclude-standard","-z")).ToHashSet(StringComparer.Ordinal);
+        var remote=Split0(await Run("ls-tree","-r","--name-only","-z",Upstream));
+        var dirty=Split0(await Run("diff","--name-only","-z","HEAD","--")).ToHashSet(StringComparer.Ordinal);
+        var list=new List<FileRow>();
+        foreach(var p in tracked.Concat(others).Concat(remote).Distinct(StringComparer.Ordinal).OrderBy(x=>x,StringComparer.OrdinalIgnoreCase)) {
+            if(p.Equals(".gitattributes",StringComparison.Ordinal)||p.Equals(".gitignore",StringComparison.Ordinal)) continue;
+            var full=Abs(p); var f=new FileInfo(full); var isTracked=tracked.Contains(p);
+            var localObj=await ObjectAt("HEAD",p); var remoteObj=await ObjectAt(Upstream,p);
+            var current=localObj==remoteObj; var local=localObj==""?0:await Count("HEAD",p); var rv=remoteObj==""?0:await Count(Upstream,p);
+            locks.TryGetValue(p,out var l); bool mine=l?.Mine??false, other=l!=null&&!mine, lockable=s.Lockable(p);
+            if(lockable&&isTracked&&f.Exists&&!mine&&!dirty.Contains(p)&&!f.IsReadOnly) { f.IsReadOnly=true; }
+            var states=new List<string>(); if(l!=null)states.Add(mine?"By you":"By teammate"); else states.Add(lockable?"Available":"No lock required");
+            if(!current) states.Add("Outdated"); if(dirty.Contains(p))states.Add("Modified"); if(others.Contains(p))states.Add("Untracked"); if(!f.Exists)states.Add("Not local");
+            list.Add(new(p,Path.GetFileName(p),string.Join(" · ",states),other||!current?"#9A6700":mine||dirty.Contains(p)?"#0969DA":"#1A7F37",l?.Owner??"",l?.At??"",$"{local}/{rv}",Path.GetExtension(p).TrimStart('.'),f.Exists?$"{f.Length/1024.0:0.0} KB":"—",f.Exists?f.LastWriteTime.ToString("yyyy-MM-dd HH:mm"):"—",f.Exists,isTracked,mine,other,lockable,current));
+        }
+        return list;
+    }
+    public async Task<List<Revision>> History(string path) {
+        var txt=await Run("log","--format=%H%x00%an%x00%aI%x00",Upstream,"--",path);
+        var a=txt.Split('\0',StringSplitOptions.RemoveEmptyEntries);
+        var revisions=new List<Revision>(); for(int i=0;i+2<a.Length;i+=3) {
+            if(a[i].Trim().Length!=40&&a[i].Trim().Length!=64) break;
+            var date=DateTimeOffset.TryParse(a[i+2],out var dt)?dt.LocalDateTime.ToString("yyyy-MM-dd HH:mm"):a[i+2];
+            revisions.Add(new(0,a[i+1],date,a[i].Trim(),path));
+        }
+        return revisions.Select((r,i)=>r with {Number=revisions.Count-i}).ToList();
+    }
+    public async Task Checkout(string[] paths) {
+        await Fetch();
+        if ((await Run("rev-parse","HEAD")).Trim() != (await Run("rev-parse",Upstream)).Trim())
+            throw new InvalidOperationException($"Check Out requires the same commit as {s.Remote}/{s.Branch}. Get Latest if behind, or publish local commits first.");
+        var locks=await Locks();
+        foreach(var p in paths) {
+            if(!s.Lockable(p)) throw new InvalidOperationException($"{p}: this extension does not require a lock.");
+            if(!File.Exists(Abs(p))||await ObjectAt("HEAD",p)==""||await ObjectAt("HEAD",p)!=await ObjectAt(Upstream,p)) throw new InvalidOperationException($"{p}: get the latest version first.");
+            if(locks.TryGetValue(p,out var l)&&!l.Mine) throw new InvalidOperationException($"{p}: locked by {l.Owner}.");
+            var attr=await Run("check-attr","lockable","--",p);
+            if(!attr.TrimEnd().EndsWith(": set",StringComparison.Ordinal)) throw new InvalidOperationException($"{p}: configure and commit .gitattributes first in Settings.");
+        }
+        foreach(var p in paths) { if(!locks.ContainsKey(p)) await Run("lfs","lock","--remote",s.Remote,"--",p); File.SetAttributes(Abs(p),File.GetAttributes(Abs(p))&~FileAttributes.ReadOnly); }
+    }
+    public async Task Checkin(string[] paths,string comment) {
+        await Fetch(); var locks=await Locks();
+        foreach(var p in paths) {
+            if(locks.TryGetValue(p,out var l)&&!l.Mine)throw new InvalidOperationException($"{p}: locked by another user.");
+            if(s.Lockable(p)) {
+                var attr=await Run("check-attr","lockable","--",p);
+                if(!attr.TrimEnd().EndsWith(": set",StringComparison.Ordinal))throw new InvalidOperationException($"{p}: configure and commit .gitattributes first.");
+                if(await ObjectAt(Upstream,p)!=""&&!locks.ContainsKey(p)) throw new InvalidOperationException($"{p}: check out first.");
+            }
+            if(await ObjectAt("HEAD",p)!=await ObjectAt(Upstream,p)) {
+                // Retry is allowed below only for unpublished changes on selected paths.
+                if((await Run("rev-list","--count",$"HEAD..{Upstream}")).Trim()!="0") throw new InvalidOperationException("Remote changes exist. Resolve them before checking in.");
+            }
+        }
+        if((await Run("rev-list","--count",$"HEAD..{Upstream}")).Trim()!="0") throw new InvalidOperationException("Remote changes exist. Get Latest before checking in.");
+        var ahead=Split0(await Run("log","--format=","--name-only","--no-renames","-z",$"{Upstream}..HEAD"));
+        if(ahead.Except(paths,StringComparer.Ordinal).Any()) throw new InvalidOperationException("Unpublished commits modify other files. Select those files too or resolve them in Git.");
+        var staged=Split0(await Run("diff","--cached","--no-renames","--name-only","-z"));
+        // The path-limited commit below leaves unrelated staged files in the index.
+        foreach (var path in staged.Intersect(paths,StringComparer.Ordinal))
+            if ((await Run("diff","--name-only","-z","--",path)).Length != 0)
+                throw new InvalidOperationException($"{path}: staged and working copies differ. Resolve these edits before checking in.");
+        foreach (var path in paths)
+            if (!File.Exists(Abs(path))) throw new InvalidOperationException($"Missing file: {path}. Check-in stopped to prevent deletion.");
+        await Run(new[]{"add","--"}.Concat(paths).ToArray());
+        var changes=Split0(await Run(new[]{"diff","--cached","--name-only","-z","--"}.Concat(paths).ToArray()));
+        if(changes.Length>0) await Run(new[]{"commit","-m",string.IsNullOrWhiteSpace(comment)?"Check in "+string.Join(", ",paths.Select(Path.GetFileName)):comment,"--"}.Concat(paths).ToArray());
+        await Run("push",s.Remote,$"HEAD:refs/heads/{s.Branch}");
+        foreach(var p in paths) { if(locks.TryGetValue(p,out var l)&&l.Mine) await Run("lfs","unlock","--remote",s.Remote,"--",p); if(s.Lockable(p)&&File.Exists(Abs(p)))File.SetAttributes(Abs(p),File.GetAttributes(Abs(p))|FileAttributes.ReadOnly); }
+    }
+    public async Task Cancel(string[] paths) {
+        await Fetch();var locks=await Locks();
+        var ahead=Split0(await Run("log","--format=","--name-only","--no-renames","-z",$"{Upstream}..HEAD"));
+        foreach(var p in paths) if(!locks.TryGetValue(p,out var l)||!l.Mine||ahead.Contains(p))throw new InvalidOperationException($"{p}: not your lock, or contains unpublished commits. No changes discarded.");
+        await RequireCleanIndex();
+        foreach (var path in paths) {
+            var backup = BackupPath(path);
+            if (File.Exists(Abs(path))) File.Copy(Abs(path),backup);
+            await Run("restore","--source=HEAD","--worktree","--",path);
+            await Run("lfs","unlock","--remote",s.Remote,"--",path);
+        }
+    }
+    string BackupPath(string path) {
+        var folder = Path.Combine(s.Repository,".git","GitVaultBackups");
+        Directory.CreateDirectory(folder);
+        return Path.Combine(folder,Guid.NewGuid().ToString("N")+"-"+Path.GetFileName(path));
+    }
+    async Task RequireCleanIndex() {
+        if ((await Run("diff","--cached","--name-only","-z","HEAD","--")).Length > 0)
+            throw new InvalidOperationException("Resolve staged changes before cancelling or restoring.");
+    }
+    public async Task Restore(Revision revision) {
+        await Fetch();
+        var path = revision.Path;
+        var target = Abs(path);
+        if (!File.Exists(target) || (await Run("rev-parse","HEAD")).Trim() != (await Run("rev-parse",Upstream)).Trim())
+            throw new InvalidOperationException("Restore requires a local file and synchronized history.");
+        await RequireCleanIndex();
+        if ((await Run("status","--porcelain","--",path)).Length != 0)
+            throw new InvalidOperationException("File has local changes. Check in or cancel first.");
+        var bytes = await RevisionBytes(revision);
+        if (s.Lockable(path)) await Checkout([path]);
+        if ((await Run("status","--porcelain","--",path)).Length != 0)
+            throw new InvalidOperationException("File has local changes. Check in or cancel first.");
+        var temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        await File.WriteAllBytesAsync(temp,bytes);
+        File.Replace(temp,target,BackupPath(path));
+        await Checkin([path],$"Restore {path} to version {revision.Number}");
+    }
+    public async Task Export(Revision revision,string destination) {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(s.Repository)) + Path.DirectorySeparatorChar;
+        if (Path.GetFullPath(destination).StartsWith(root,StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Export outside the repository.");
+        var bytes = await RevisionBytes(revision);
+        await using var output = new FileStream(destination,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+        await output.WriteAsync(bytes);
+    }
+    public async Task<byte[]> RevisionBytes(Revision r) {
+        var bytes=await Raw(new[]{"show",$"{r.Hash}:{r.Path}"});
+        if(Encoding.UTF8.GetString(bytes.Take(42).ToArray()).StartsWith("version https://git-lfs.github.com/spec/v1",StringComparison.Ordinal))
+            {
+            var pointer = Encoding.UTF8.GetString(bytes).Split('\n');
+            var oid = pointer.Single(line => line.StartsWith("oid sha256:"))[11..].Trim();
+            bytes=await Raw(new[]{"lfs","smudge","--",r.Path},bytes);
+            if (!Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).Equals(oid,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Unable to verify historical LFS content.");
+        }
+        return bytes;
+    }
+    public async Task ConfigureExtensions() {
+        await Fetch(); if((await Run("status","--porcelain")).Trim().Length>0||(await Run("rev-list","--count",$"{Upstream}..HEAD")).Trim()!="0"||(await Run("rev-list","--count",$"HEAD..{Upstream}")).Trim()!="0")throw new InvalidOperationException("Configuration requires a clean, synchronized repository. Commit or resolve existing changes first."); await Run("lfs","install","--local");
+        foreach(var ext in s.LockExtensions) {
+            if(ext.Skip(1).Any(c=>!char.IsLetterOrDigit(c)))throw new InvalidOperationException("Use simple file extensions separated by semicolons.");
+            var pattern="*."+string.Concat(ext.TrimStart('.').Select(c=>char.IsLetter(c)?$"[{char.ToLowerInvariant(c)}{char.ToUpperInvariant(c)}]":c.ToString()));
+            await Run("lfs","track","--lockable",pattern);
+        }
+        await Run("add","--",".gitattributes");
+        if((await Run("diff","--cached","--name-only","--",".gitattributes")).Trim().Length>0) await Run("commit","-m","Configure GitVault lockable file types","--",".gitattributes");
+        await Run("push",s.Remote,$"HEAD:refs/heads/{s.Branch}");
+    }
+}

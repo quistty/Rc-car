@@ -1,0 +1,26 @@
+<Window x:Class="GitVault.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="GitVault" Width="1440" Height="840" MinWidth="950" MinHeight="580" Background="#FFFFFF" FontFamily="Segoe UI" FontSize="13">
+ <Grid>
+  <Grid.RowDefinitions><RowDefinition Height="64"/><RowDefinition Height="60"/><RowDefinition Height="*"/><RowDefinition Height="35"/></Grid.RowDefinitions>
+  <Border Background="#F6F8FA" BorderBrush="#D0D7DE" BorderThickness="0,0,0,1" Padding="22,0"><DockPanel LastChildFill="True">
+   <Button DockPanel.Dock="Right" Click="Settings_Click" VerticalAlignment="Center">⚙  Settings</Button>
+   <StackPanel Orientation="Horizontal" VerticalAlignment="Center"><Border Background="#24292F" CornerRadius="7" Width="35" Height="35"><TextBlock Foreground="White" FontSize="21" Text="◇" HorizontalAlignment="Center" VerticalAlignment="Center"/></Border><TextBlock Text="GitVault" FontSize="22" FontWeight="SemiBold" Margin="12,0,22,0" VerticalAlignment="Center"/><TextBlock x:Name="ProjectLabel" Foreground="#57606A" VerticalAlignment="Center" Text="Select a repository"/></StackPanel>
+  </DockPanel></Border>
+  <Border Grid.Row="1" Padding="20,10" BorderBrush="#D0D7DE" BorderThickness="0,0,0,1"><StackPanel x:Name="Toolbar" Orientation="Horizontal"><Button Click="Latest_Click">↓  Get Latest</Button><Button Click="Refresh_Click">↻  Refresh</Button><Button Click="Checkout_Click">Check Out</Button><Button Click="Checkin_Click">Check In</Button><Button Click="Cancel_Click">Cancel Checkout</Button></StackPanel></Border>
+  <Grid Grid.Row="2"><Grid.ColumnDefinitions><ColumnDefinition Width="245" MinWidth="150"/><ColumnDefinition Width="5"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+   <Border Background="#F6F8FA" Padding="14"><DockPanel><TextBlock DockPanel.Dock="Top" Text="PROJECT FILES" FontWeight="SemiBold" Foreground="#57606A" Margin="4,7,0,14"/><TreeView x:Name="FolderTree" SelectedItemChanged="Folder_Changed" BorderThickness="0" Background="Transparent"/></DockPanel></Border>
+   <GridSplitter Grid.Column="1" HorizontalAlignment="Stretch" Background="#D0D7DE"/>
+   <Grid Grid.Column="2"><Grid.RowDefinitions><RowDefinition Height="42"/><RowDefinition Height="3*"/><RowDefinition Height="5"/><RowDefinition Height="2*" MinHeight="130"/></Grid.RowDefinitions>
+    <TextBlock x:Name="Breadcrumb" Text="Files" Margin="16,0" VerticalAlignment="Center" FontWeight="SemiBold" FontSize="15"/>
+    <DataGrid x:Name="FilesGrid" Grid.Row="1" SelectionMode="Extended" SelectionUnit="FullRow" SelectionChanged="Files_SelectionChanged" MouseDoubleClick="Open_Click" HorizontalScrollBarVisibility="Auto">
+     <DataGrid.ContextMenu><ContextMenu><MenuItem Header="Open file" Click="Open_Click"/><Separator/><MenuItem Header="Check Out" Click="Checkout_Click"/><MenuItem Header="Check In" Click="Checkin_Click"/><MenuItem Header="Cancel Checkout" Click="Cancel_Click"/></ContextMenu></DataGrid.ContextMenu>
+     <DataGrid.Columns><DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="2*"/><DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="160"><DataGridTextColumn.ElementStyle><Style TargetType="TextBlock"><Setter Property="Foreground" Value="{Binding Color}"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="VerticalAlignment" Value="Center"/></Style></DataGridTextColumn.ElementStyle></DataGridTextColumn><DataGridTextColumn Header="Checked out by" Binding="{Binding Owner}" Width="125"/><DataGridTextColumn Header="Checked out at" Binding="{Binding LockedAt}" Width="145"/><DataGridTextColumn Header="Local / remote" Binding="{Binding Versions}" Width="100"/><DataGridTextColumn Header="Type" Binding="{Binding Type}" Width="90"/><DataGridTextColumn Header="Size" Binding="{Binding Size}" Width="80"/><DataGridTextColumn Header="Modified" Binding="{Binding Modified}" Width="145"/></DataGrid.Columns>
+    </DataGrid>
+    <GridSplitter Grid.Row="2" HorizontalAlignment="Stretch" Background="#D0D7DE"/>
+    <DockPanel Grid.Row="3" Margin="0,8,0,0"><Border DockPanel.Dock="Top" Padding="15,6" BorderBrush="#D0D7DE" BorderThickness="0,0,0,1"><DockPanel><StackPanel DockPanel.Dock="Right" Orientation="Horizontal"><Button Click="Export_Click">Export Version</Button><Button Click="Restore_Click">Restore Version</Button></StackPanel><StackPanel><TextBlock Text="Version history" FontWeight="SemiBold" FontSize="15"/><TextBlock x:Name="HistoryLabel" Text="Select a file" Foreground="#57606A"/></StackPanel></DockPanel></Border>
+     <DataGrid x:Name="HistoryGrid" SelectionMode="Single"><DataGrid.Columns><DataGridTextColumn Header="Version" Binding="{Binding Number}" Width="100"/><DataGridTextColumn Header="Author" Binding="{Binding Author}" Width="2*"/><DataGridTextColumn Header="Date" Binding="{Binding Date}" Width="2*"/></DataGrid.Columns></DataGrid>
+    </DockPanel>
+   </Grid>
+  </Grid>
+  <Border Grid.Row="3" Background="#F6F8FA" BorderBrush="#D0D7DE" BorderThickness="0,1,0,0" Padding="15,0"><DockPanel><TextBlock x:Name="StatusLabel" VerticalAlignment="Center" Text="Ready" Foreground="#57606A"/></DockPanel></Border>
+ </Grid>
+</Window>
