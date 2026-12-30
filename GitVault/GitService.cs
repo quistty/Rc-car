@@ -4,9 +4,9 @@ using System.Text;
 using System.Text.Json;
 
 namespace GitVault;
-public sealed record VaultSettings(string Repository, string Git, string Remote, string Branch, string Extensions)
+public sealed record VaultSettings(string Repository, string Git, string Remote, string Extensions)
 {
-    public static VaultSettings Default => new("", "git", "origin", "main", ".SLDPRT;.SLDASM;.SLDDRW");
+    public static VaultSettings Default => new("", "git", "origin", ".SLDPRT;.SLDASM;.SLDDRW");
     public string[] LockExtensions => Extensions.Split(';', StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries)
         .Select(e => e.StartsWith('.') ? e : "." + e).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     public bool Lockable(string p) => LockExtensions.Contains(Path.GetExtension(p), StringComparer.OrdinalIgnoreCase);
@@ -17,7 +17,9 @@ public sealed record FileRow(string Path, string Name, string Status, string Col
 public sealed class GitService(VaultSettings s)
 {
     public VaultSettings Settings => s;
-    public string Upstream => $"refs/remotes/{s.Remote}/{s.Branch}";
+    public string Branch { get; private set; } = "";
+    string LocalRef => $"refs/heads/{Branch}";
+    public string Upstream => $"refs/remotes/{s.Remote}/{Branch}";
     public string Abs(string p) {
         string root = Path.GetFullPath(s.Repository).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         string target = Path.GetFullPath(Path.Combine(root,p.Replace('/',Path.DirectorySeparatorChar)));
@@ -51,20 +53,44 @@ public sealed class GitService(VaultSettings s)
     public async Task<string> Run(params string[] args) => Encoding.UTF8.GetString(await Raw(args));
     static string[] Split0(string t) => t.Split('\0',StringSplitOptions.RemoveEmptyEntries);
     public async Task Validate() {
-        if(s.Remote.StartsWith("-")||s.Branch.StartsWith("-")||s.Remote.Contains(' ')) throw new InvalidOperationException("Invalid remote or branch.");
+        if(s.Remote.StartsWith("-")||s.Remote.Contains(' ')) throw new InvalidOperationException("Invalid remote or branch.");
         var root = (await Run("rev-parse","--show-toplevel")).Trim();
         if(!string.Equals(Path.GetFullPath(root).TrimEnd('\\','/'),Path.GetFullPath(s.Repository).TrimEnd('\\','/'),StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Select the root directory of the Git repository.");
-        if((await Run("branch","--show-current")).Trim()!=s.Branch) throw new InvalidOperationException($"Switch to the {s.Branch} branch in Git before continuing. Your current branch has been left in place.");
+        await CheckBranch();
         await Run("remote","get-url",s.Remote);
         await Run("lfs","version");
     }
-    public async Task Fetch() { await Validate(); await Run("fetch","--no-tags",s.Remote,$"refs/heads/{s.Branch}:{Upstream}"); await Run("rev-parse","--verify",Upstream); }
+    async Task CheckBranch() {
+        var current=(await Run("branch","--show-current")).Trim();
+        if(current.Length==0) throw new InvalidOperationException("Detached HEAD. Switch to a branch in Git and refresh.");
+        if(Branch.Length!=0 && current!=Branch)
+            throw new InvalidOperationException($"Branch changed from {Branch} to {current}. Refresh before continuing.");
+        Branch=current;
+    }
+    public async Task Fetch(Func<string,bool>? confirmPublish=null) {
+        await Validate();
+        try {
+            await Run("fetch","--no-tags",s.Remote,$"{LocalRef}:{Upstream}");
+        } catch(InvalidOperationException ex) when(ex.Message.Contains("couldn't find remote ref",StringComparison.Ordinal)) {
+            if(confirmPublish==null || !confirmPublish($"Publish {Branch} to {s.Remote}? This uploads all commits on this branch, including any local commits."))
+                throw new InvalidOperationException($"Publish {Branch} to {s.Remote} first, then refresh.");
+            await PushBranch();
+            await Run("fetch","--no-tags",s.Remote,$"{LocalRef}:{Upstream}");
+        }
+        await Run("rev-parse","--verify",Upstream);
+        await CheckBranch();
+    }
+    async Task PushBranch() {
+        await CheckBranch();
+        await Run("push",s.Remote,$"{LocalRef}:{LocalRef}");
+    }
     public async Task Latest() {
         await Fetch();
         var target = (await Run("rev-parse","--verify",Upstream)).Trim();
         if ((await Run("rev-parse","HEAD")).Trim() == target) return;
 
         // Git checks the index and working tree for collisions before a fast-forward.
+        await CheckBranch();
         await Run("merge","--ff-only","--no-autostash","--no-overwrite-ignore",target);
     }
     public async Task<Dictionary<string,LockInfo>> Locks() {
@@ -121,7 +147,7 @@ public sealed class GitService(VaultSettings s)
     public async Task Checkout(string[] paths) {
         await Fetch();
         if ((await Run("rev-parse","HEAD")).Trim() != (await Run("rev-parse",Upstream)).Trim())
-            throw new InvalidOperationException($"Check Out requires the same commit as {s.Remote}/{s.Branch}. Get Latest if behind, or publish local commits first.");
+            throw new InvalidOperationException($"Check Out requires the same commit as {s.Remote}/{Branch}. Get Latest if behind, or publish local commits first.");
         var locks=await Locks();
         foreach(var p in paths) {
             if(!s.Lockable(p)) throw new InvalidOperationException($"{p}: this extension does not require a lock.");
@@ -156,10 +182,11 @@ public sealed class GitService(VaultSettings s)
                 throw new InvalidOperationException($"{path}: staged and working copies differ. Resolve these edits before checking in.");
         foreach (var path in paths)
             if (!File.Exists(Abs(path))) throw new InvalidOperationException($"Missing file: {path}. Check-in stopped to prevent deletion.");
+        await CheckBranch();
         await Run(new[]{"add","--"}.Concat(paths).ToArray());
         var changes=Split0(await Run(new[]{"diff","--cached","--name-only","-z","--"}.Concat(paths).ToArray()));
         if(changes.Length>0) await Run(new[]{"commit","-m",string.IsNullOrWhiteSpace(comment)?"Check in "+string.Join(", ",paths.Select(Path.GetFileName)):comment,"--"}.Concat(paths).ToArray());
-        await Run("push",s.Remote,$"HEAD:refs/heads/{s.Branch}");
+        await PushBranch();
         foreach(var p in paths) { if(locks.TryGetValue(p,out var l)&&l.Mine) await Run("lfs","unlock","--remote",s.Remote,"--",p); if(s.Lockable(p)&&File.Exists(Abs(p)))File.SetAttributes(Abs(p),File.GetAttributes(Abs(p))|FileAttributes.ReadOnly); }
     }
     public async Task Cancel(string[] paths) {
@@ -230,6 +257,6 @@ public sealed class GitService(VaultSettings s)
         }
         await Run("add","--",".gitattributes");
         if((await Run("diff","--cached","--name-only","--",".gitattributes")).Trim().Length>0) await Run("commit","-m","Configure GitVault lockable file types","--",".gitattributes");
-        await Run("push",s.Remote,$"HEAD:refs/heads/{s.Branch}");
+        await PushBranch();
     }
 }
