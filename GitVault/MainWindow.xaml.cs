@@ -18,7 +18,7 @@ public partial class MainWindow : Window
     public MainWindow() {
         InitializeComponent();
         try {if(File.Exists(ConfigPath))settings=JsonSerializer.Deserialize<VaultSettings>(File.ReadAllText(ConfigPath))??settings;}catch{}
-        Loaded+=async (_,_)=> {if(string.IsNullOrWhiteSpace(settings.Repository)) Settings_Click(this,new RoutedEventArgs()); else {git=new(settings);await Execute(Refresh,"Ready");}};
+        Loaded+=async (_,_)=> {if(string.IsNullOrWhiteSpace(settings.Repository)) Settings_Click(this,new RoutedEventArgs()); else {await Execute(Refresh,"Ready");}};
     }
     async Task Execute(Func<Task> operation,string success) {
         if(busy)return;
@@ -28,14 +28,27 @@ public partial class MainWindow : Window
         catch(Exception e){StatusLabel.Text="Operation failed — refresh to verify current state";MessageBox.Show(this,e.Message,"GitVault",MessageBoxButton.OK,MessageBoxImage.Warning);}
         finally {busy=false;Toolbar.IsEnabled=true;FilesGrid.IsEnabled=true;HistoryGrid.IsEnabled=true;FolderTree.IsEnabled=true;}
     }
-    GitService Service => git??throw new InvalidOperationException("Choose a repository in Settings.");
+    GitService Service => git??throw new InvalidOperationException("Save repository settings and refresh the branch.");
     string[] Selected()=>FilesGrid.SelectedItems.Cast<FileRow>().Select(f=>f.Path).ToArray();
     string[] RequireSelection(){var a=Selected();if(a.Length==0)throw new InvalidOperationException("Select at least one file.");return a;}
     bool Confirm(string msg)=>MessageBox.Show(this,msg,"GitVault",MessageBoxButton.YesNo,MessageBoxImage.Warning)==MessageBoxResult.Yes;
     async Task Refresh() {
-        await Service.Fetch();
+        var session=new GitService(settings);
+        historyGeneration++;
+        FolderTree.Items.Clear();
+        FilesGrid.ItemsSource=null;
+        HistoryGrid.ItemsSource=null;
+        all.Clear();
+        ProjectLabel.Text="Loading branch...";
+        git=null;
+        try {
+            await session.Fetch(message=>MessageBox.Show(this,message,"Publish branch",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)==MessageBoxResult.Yes);
+        } finally {
+            ProjectLabel.Text=session.Branch.Length==0?"No active branch":session.Branch;
+        }
+        git=session;
         all=await Service.List();
-        ProjectLabel.Text=Path.GetFileName(settings.Repository.TrimEnd('\\','/'))+"  /  "+settings.Branch;
+        ProjectLabel.Text=Path.GetFileName(settings.Repository.TrimEnd('\\','/'))+"  /  "+Service.Branch;
         var root=new TreeViewItem{Header=Path.GetFileName(settings.Repository.TrimEnd('\\','/')),Tag="",IsExpanded=true};
         var nodes=new Dictionary<string,TreeViewItem>{{"",root}};
         foreach(var f in all){
@@ -137,7 +150,7 @@ public class ScrollableDialog : Window
 }
 public sealed class SettingsDialog : ScrollableDialog
 {
-    readonly TextBox repo=new(),git=new(),remote=new(),branch=new(),ext=new();
+    readonly TextBox repo=new(),git=new(),remote=new(),ext=new();
     public VaultSettings Result {get;private set;}
     public bool Configure {get;private set;}
     public SettingsDialog(VaultSettings s) : base(640,640) {
@@ -148,10 +161,10 @@ public sealed class SettingsDialog : ScrollableDialog
         Field("Repository root",repo,s.Repository);
         var browse=new Button{Content="Browse…",HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,5,0,4)};
         browse.Click+=(_,_)=>{var d=new OpenFolderDialog{Title="Select Git repository root"};if(d.ShowDialog(this)==true)repo.Text=d.FolderName;};panel.Children.Add(browse);
-        Field("Git executable (PATH name or absolute path)",git,s.Git);Field("Remote",remote,s.Remote);Field("Branch",branch,s.Branch);Field("Lockable extensions (semicolon-separated)",ext,s.Extensions);
-        panel.Children.Add(new TextBlock{Text="Configure & Save updates .gitattributes and commits/pushes it to the remote. Use only on a clean, synchronized repository.",TextWrapping=TextWrapping.Wrap,Foreground=System.Windows.Media.Brushes.DimGray,Margin=new Thickness(0,12,0,12)});
+        Field("Git executable (PATH name or absolute path)",git,s.Git);Field("Remote",remote,s.Remote);Field("Lockable extensions (semicolon-separated)",ext,s.Extensions);
+        panel.Children.Add(new TextBlock{Text="GitVault follows the checked-out branch. Configure & Save updates .gitattributes and commits/pushes it to the remote. Use only on a clean, synchronized repository.",TextWrapping=TextWrapping.Wrap,Foreground=System.Windows.Media.Brushes.DimGray,Margin=new Thickness(0,12,0,12)});
         var buttons=Actions;
-        void Save(bool configure){if(!Directory.Exists(repo.Text.Trim())||string.IsNullOrWhiteSpace(git.Text)||string.IsNullOrWhiteSpace(remote.Text)||string.IsNullOrWhiteSpace(branch.Text)){MessageBox.Show(this,"Enter a valid repository and Git settings.");return;}Result=new(repo.Text.Trim(),git.Text.Trim(),remote.Text.Trim(),branch.Text.Trim(),ext.Text.Trim());Configure=configure;DialogResult=true;}
+        void Save(bool configure){if(!Directory.Exists(repo.Text.Trim())||string.IsNullOrWhiteSpace(git.Text)||string.IsNullOrWhiteSpace(remote.Text)){MessageBox.Show(this,"Enter a valid repository and Git settings.");return;}Result=new(repo.Text.Trim(),git.Text.Trim(),remote.Text.Trim(),ext.Text.Trim());Configure=configure;DialogResult=true;}
         var apply=new Button{Content="Configure & Save"};apply.Click+=(_,_)=>Save(true);buttons.Children.Add(apply);
         var save=new Button{Content="Save settings"};save.Click+=(_,_)=>Save(false);buttons.Children.Add(save);
         AddCancel();

@@ -22,7 +22,7 @@ Build.ps1 publishes to the same standalone path tracked by Git LFS.
 
 ## Set up
 1. Start GitVault and enter the repository root, Git executable (git if on PATH),
-   remote origin, branch main (or your actual current branch), and lockable
+   remote origin, and lockable
    extensions. Each computer stores its own settings in LocalAppData/GitVault.
 2. Use Configure & Save on ONE synchronized clean clone. It runs Git LFS setup,
    adds lockable patterns to .gitattributes, commits and pushes that file.
@@ -32,6 +32,14 @@ Build.ps1 publishes to the same standalone path tracked by Git LFS.
    latest. Use distinct GitHub identities for the two team members.
 4. Test lock ownership, conflicts, cancellation, failed pushes and restoration
    in a disposable repository before using actual CAD models.
+
+## Switching branches
+Switch branches in Git or GitHub Desktop, then click Refresh. GitVault uses
+the checked-out branch and its same-named branch on the configured remote.
+Older saved branch settings are ignored. For a local-only branch, Refresh
+asks before publishing all committed work. Detached HEAD requires switching
+to a branch first. Finish edits and release locks before switching since
+LFS locks can affect the same file path across branches.
 
 ## Notes and limitations
 - Refresh fetches remote metadata and verified lock ownership without changing
@@ -46,7 +54,7 @@ Build.ps1 publishes to the same standalone path tracked by Git LFS.
 - Check In commits selected files and preserves unrelated staged edits. A selected
   file with both staged and unstaged changes needs review first. A failed push
   can leave a local commit. Select the same files to retry the push.
-- Check Out requires the configured branch to match the remote commit.
+- Check Out requires the checked-out branch to match the remote commit.
   Check In also allows a retry with unpublished commits limited to the selection.
 - Branch divergence requires manual Git resolution, never automatic reset/rebase.
 - The folder tree is derived from tracked, non-ignored untracked, and remote files.
