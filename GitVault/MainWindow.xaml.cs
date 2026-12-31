@@ -13,6 +13,9 @@ public partial class MainWindow : Window
     GitService? git;
     List<FileRow> all=new();
     string folder="";
+    readonly Dictionary<string,TreeViewItem> nodes=new();
+    readonly Stack<string> back=new(), forward=new();
+    bool navigating;
     bool busy;
     int historyGeneration;
     public MainWindow() {
@@ -22,11 +25,11 @@ public partial class MainWindow : Window
     }
     async Task Execute(Func<Task> operation,string success) {
         if(busy)return;
-        busy=true;Toolbar.IsEnabled=false;FilesGrid.IsEnabled=false;HistoryGrid.IsEnabled=false;FolderTree.IsEnabled=false;
+        busy=true;Navigation.IsEnabled=false;Toolbar.IsEnabled=false;FilesGrid.IsEnabled=false;HistoryGrid.IsEnabled=false;FolderTree.IsEnabled=false;
         StatusLabel.Text="Working…";
         try {await operation();StatusLabel.Text=success+" · "+DateTime.Now.ToString("HH:mm:ss");}
         catch(Exception e){StatusLabel.Text="Operation failed — refresh to verify current state";MessageBox.Show(this,e.Message,"GitVault",MessageBoxButton.OK,MessageBoxImage.Warning);}
-        finally {busy=false;Toolbar.IsEnabled=true;FilesGrid.IsEnabled=true;HistoryGrid.IsEnabled=true;FolderTree.IsEnabled=true;}
+        finally {busy=false;Navigation.IsEnabled=true;Toolbar.IsEnabled=true;FilesGrid.IsEnabled=true;HistoryGrid.IsEnabled=true;FolderTree.IsEnabled=true;}
     }
     GitService Service => git??throw new InvalidOperationException("Save repository settings and refresh the branch.");
     string[] Selected()=>FilesGrid.SelectedItems.Cast<FileRow>().Select(f=>f.Path).ToArray();
@@ -35,10 +38,7 @@ public partial class MainWindow : Window
     async Task Refresh() {
         var session=new GitService(settings);
         historyGeneration++;
-        FolderTree.Items.Clear();
-        FilesGrid.ItemsSource=null;
-        HistoryGrid.ItemsSource=null;
-        all.Clear();
+        ClearBrowser();
         ProjectLabel.Text="Loading branch...";
         git=null;
         try {
@@ -49,8 +49,11 @@ public partial class MainWindow : Window
         git=session;
         all=await Service.List();
         ProjectLabel.Text=Path.GetFileName(settings.Repository.TrimEnd('\\','/'))+"  /  "+Service.Branch;
+        BuildTree();
+    }
+    void BuildTree(){
         var root=new TreeViewItem{Header=Path.GetFileName(settings.Repository.TrimEnd('\\','/')),Tag="",IsExpanded=true};
-        var nodes=new Dictionary<string,TreeViewItem>{{"",root}};
+        nodes.Add("",root);
         foreach(var f in all){
             var pieces=f.Path.Split('/');string prefix="";
             for(int i=0;i<pieces.Length-1;i++){
@@ -60,23 +63,102 @@ public partial class MainWindow : Window
         }
         FolderTree.Items.Clear();FolderTree.Items.Add(root);
         if(!nodes.ContainsKey(folder))folder="";
-        var selected=nodes[folder];selected.IsSelected=true;
-        ShowFolder();
+        Navigate(folder,false);
     }
-    void ShowFolder(){
-        Breadcrumb.Text=folder==""?"Files":folder.Replace("/","  /  ");
-        FilesGrid.ItemsSource=all.Where(f=>((f.Path.Contains('/')?f.Path[..f.Path.LastIndexOf('/')]:"")==folder)).ToList();
-        HistoryGrid.ItemsSource=null;HistoryLabel.Text="Select a file";historyGeneration++;
+
+    void ClearBrowser(){
+        nodes.Clear();
+        FolderTree.Items.Clear();
+        FilesGrid.ItemsSource=null;
+        HistoryGrid.ItemsSource=null;
+        HistoryLabel.Text="Select a file";
+        all.Clear();
+        Breadcrumb.Children.Clear();
+        ItemCount.Text="";
+        BackButton.IsEnabled=ForwardButton.IsEnabled=UpButton.IsEnabled=false;
     }
-    void Folder_Changed(object sender,RoutedPropertyChangedEventArgs<object> e){if(e.NewValue is TreeViewItem i&&i.Tag is string p){folder=p;ShowFolder();}}
+
+    static string ParentPath(string path){
+        int slash=path.LastIndexOf('/');
+        return slash<0?"":path[..slash];
+    }
+
+    void Navigate(string path,bool remember=true){
+        if(navigating || !nodes.TryGetValue(path,out var node))return;
+        if(remember && folder!=path){
+            back.Push(folder);
+            forward.Clear();
+        }
+        folder=path;
+        navigating=true;
+        try {
+            for(var parent=node.Parent as TreeViewItem;parent!=null;parent=parent.Parent as TreeViewItem)
+                parent.IsExpanded=true;
+            node.IsSelected=true;
+            node.BringIntoView();
+        } finally { navigating=false; }
+
+        Breadcrumb.Children.Clear();
+        AddCrumb("");
+        string prefix="";
+        if(folder.Length>0)foreach(var part in folder.Split('/')){
+            prefix=prefix.Length==0?part:prefix+"/"+part;
+            AddCrumb(prefix);
+        }
+        PathScroll.ScrollToRightEnd();
+        BackButton.IsEnabled=HasDestination(back);
+        ForwardButton.IsEnabled=HasDestination(forward);
+        UpButton.IsEnabled=folder.Length>0;
+        var files=all.Where(f=>ParentPath(f.Path)==folder).ToList();
+        FilesGrid.ItemsSource=files;
+        ItemCount.Text=files.Count==1?"1 file":$"{files.Count} files";
+        HistoryGrid.ItemsSource=null;
+        HistoryLabel.Text="Select a file";
+        historyGeneration++;
+    }
+
+    void AddCrumb(string path){
+        if(path!="")Breadcrumb.Children.Add(new TextBlock{Text="›",VerticalAlignment=VerticalAlignment.Center});
+        var button=new Button{Content=new TextBlock{Text=(string)nodes[path].Header},
+            Style=(Style)FindResource("PathButton"),ToolTip=path==""?settings.Repository:path};
+        button.Click+=(_,_)=>Navigate(path);
+        Breadcrumb.Children.Add(button);
+    }
+
+    bool HasDestination(Stack<string> stack){
+        while(stack.TryPeek(out var path) && (path==folder || !nodes.ContainsKey(path)))stack.Pop();
+        return stack.Count>0;
+    }
+
+    void Travel(Stack<string> from,Stack<string> to){
+        if(!HasDestination(from))return;
+        to.Push(folder);
+        Navigate(from.Pop(),false);
+    }
+    void Back_Click(object sender,RoutedEventArgs e)=>Travel(back,forward);
+    void Forward_Click(object sender,RoutedEventArgs e)=>Travel(forward,back);
+    void Up_Click(object sender,RoutedEventArgs e){if(folder!="")Navigate(ParentPath(folder));}
+    void Navigation_KeyDown(object sender,KeyEventArgs e){
+        if(busy || Keyboard.Modifiers!=ModifierKeys.Alt)return;
+        switch(e.SystemKey){
+            case Key.Left: Back_Click(sender,e);break;
+            case Key.Right: Forward_Click(sender,e);break;
+            case Key.Up: Up_Click(sender,e);break;
+            default:return;
+        }
+        e.Handled=true;
+    }
+    void Folder_Changed(object sender,RoutedPropertyChangedEventArgs<object> e){
+        if(e.NewValue is TreeViewItem {Tag:string path} && path!=folder)Navigate(path);
+    }
     async void Settings_Click(object sender,RoutedEventArgs e){
         if(busy)return;
         var dlg=new SettingsDialog(settings){Owner=this};
         if(dlg.ShowDialog()!=true)return;
         historyGeneration++;
-        FolderTree.Items.Clear();
-        FilesGrid.ItemsSource=null;
-        HistoryGrid.ItemsSource=null;
+        ClearBrowser();
+        back.Clear();
+        forward.Clear();
         settings=dlg.Result;git=new(settings);folder="";
         Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);File.WriteAllText(ConfigPath,JsonSerializer.Serialize(settings,new JsonSerializerOptions{WriteIndented=true}));
         await Execute(async()=>{if(dlg.Configure)await Service.ConfigureExtensions();await Refresh();},"Repository loaded");
