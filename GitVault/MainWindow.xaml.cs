@@ -25,11 +25,25 @@ public partial class MainWindow : Window
     }
     async Task Execute(Func<Task> operation,string success) {
         if(busy)return;
-        busy=true;Navigation.IsEnabled=false;Toolbar.IsEnabled=false;FilesGrid.IsEnabled=false;HistoryGrid.IsEnabled=false;FolderTree.IsEnabled=false;
+        SetBusy(true);
         StatusLabel.Text="Working…";
         try {await operation();StatusLabel.Text=success+" · "+DateTime.Now.ToString("HH:mm:ss");}
         catch(Exception e){StatusLabel.Text="Operation failed — refresh to verify current state";MessageBox.Show(this,e.Message,"GitVault",MessageBoxButton.OK,MessageBoxImage.Warning);}
-        finally {busy=false;Navigation.IsEnabled=true;Toolbar.IsEnabled=true;FilesGrid.IsEnabled=true;HistoryGrid.IsEnabled=true;FolderTree.IsEnabled=true;}
+        finally {SetBusy(false);}
+    }
+    void SetBusy(bool value){
+        busy=value;
+        SettingsButton.IsEnabled=Navigation.IsEnabled=Toolbar.IsEnabled=FilesGrid.IsEnabled=
+            HistoryGrid.IsEnabled=FolderTree.IsEnabled=!busy;
+        Progress.Visibility=busy?Visibility.Visible:Visibility.Collapsed;
+        UpdateActions();
+    }
+    void UpdateActions(){
+        FileActions.IsEnabled=!busy && FilesGrid.SelectedItems.Count>0;
+        RevisionActions.IsEnabled=!busy && HistoryGrid.SelectedItem is Revision;
+        int count=FilesGrid.Items.Count;
+        int selected=FilesGrid.SelectedItems.Count;
+        ItemCount.Text=(count==1?"1 file":$"{count} files")+(selected>0?$"   ·   {selected} selected":"");
     }
     GitService Service => git??throw new InvalidOperationException("Save repository settings and refresh the branch.");
     string[] Selected()=>FilesGrid.SelectedItems.Cast<FileRow>().Select(f=>f.Path).ToArray();
@@ -75,6 +89,7 @@ public partial class MainWindow : Window
         all.Clear();
         Breadcrumb.Children.Clear();
         ItemCount.Text="";
+        EmptyLabel.Visibility=Visibility.Collapsed;
         BackButton.IsEnabled=ForwardButton.IsEnabled=UpButton.IsEnabled=false;
     }
 
@@ -89,6 +104,7 @@ public partial class MainWindow : Window
             back.Push(folder);
             forward.Clear();
         }
+        if(folder!=path)Filter.Clear();
         folder=path;
         navigating=true;
         try {
@@ -109,12 +125,39 @@ public partial class MainWindow : Window
         BackButton.IsEnabled=HasDestination(back);
         ForwardButton.IsEnabled=HasDestination(forward);
         UpButton.IsEnabled=folder.Length>0;
-        var files=all.Where(f=>ParentPath(f.Path)==folder).ToList();
+        ShowFiles();
+    }
+    void ShowFiles(){
+        var query=Filter.Text.Trim();
+        var files=all.Where(f=>ParentPath(f.Path)==folder &&
+            f.Name.Contains(query,StringComparison.OrdinalIgnoreCase)).ToList();
+        FilesGrid.UnselectAll();
         FilesGrid.ItemsSource=files;
-        ItemCount.Text=files.Count==1?"1 file":$"{files.Count} files";
+        EmptyLabel.Visibility=files.Count==0?Visibility.Visible:Visibility.Collapsed;
+        EmptyLabel.Text=query.Length>0?"No matching files in this folder":"No files here. Choose a subfolder on the left.";
         HistoryGrid.ItemsSource=null;
-        HistoryLabel.Text="Select a file";
+        HistoryLabel.Text="Select a file to see its versions";
         historyGeneration++;
+        UpdateActions();
+    }
+    void Filter_Changed(object sender,TextChangedEventArgs e){
+        Hint.Visibility=Filter.Text.Length==0?Visibility.Visible:Visibility.Collapsed;
+        if(nodes.Count>0)ShowFiles();
+    }
+    void ClearFilter_Click(object sender,RoutedEventArgs e){
+        Filter.Clear();
+        Filter.Focus();
+    }
+    void Revision_Changed(object sender,SelectionChangedEventArgs e)=>UpdateActions();
+    void Row_DoubleClick(object sender,MouseButtonEventArgs e){
+        if(e.ChangedButton==MouseButton.Left && sender is DataGridRow row && row.Item==FilesGrid.SelectedItem)
+            Open_Click(sender,e);
+    }
+    void Files_KeyDown(object sender,KeyEventArgs e){
+        if(e.Key==Key.Enter && FilesGrid.SelectedItems.Count==1){
+            e.Handled=true;
+            Open_Click(sender,e);
+        }
     }
 
     void AddCrumb(string path){
@@ -139,7 +182,17 @@ public partial class MainWindow : Window
     void Forward_Click(object sender,RoutedEventArgs e)=>Travel(forward,back);
     void Up_Click(object sender,RoutedEventArgs e){if(folder!="")Navigate(ParentPath(folder));}
     void Navigation_KeyDown(object sender,KeyEventArgs e){
-        if(busy || Keyboard.Modifiers!=ModifierKeys.Alt)return;
+        if(busy)return;
+        if(e.Key==Key.F && Keyboard.Modifiers==ModifierKeys.Control){
+            Filter.Focus();Filter.SelectAll();e.Handled=true;return;
+        }
+        if(e.Key==Key.Escape && Filter.IsKeyboardFocusWithin){
+            Filter.Clear();FilesGrid.Focus();e.Handled=true;return;
+        }
+        if(e.Key==Key.F5 && !e.IsRepeat && settings.Repository.Length>0){
+            e.Handled=true;Refresh_Click(sender,e);return;
+        }
+        if(Keyboard.Modifiers!=ModifierKeys.Alt)return;
         switch(e.SystemKey){
             case Key.Left: Back_Click(sender,e);break;
             case Key.Right: Forward_Click(sender,e);break;
@@ -157,6 +210,7 @@ public partial class MainWindow : Window
         if(dlg.ShowDialog()!=true)return;
         historyGeneration++;
         ClearBrowser();
+        Filter.Clear();
         back.Clear();
         forward.Clear();
         settings=dlg.Result;git=new(settings);folder="";
@@ -182,9 +236,14 @@ public partial class MainWindow : Window
     }
     async void Files_SelectionChanged(object sender,SelectionChangedEventArgs e){
         int generation=++historyGeneration;HistoryGrid.ItemsSource=null;
+        UpdateActions();
+        if(FilesGrid.SelectedItems.Count>1){HistoryLabel.Text="Select one file to see its versions";return;}
         if(busy||FilesGrid.SelectedItem is not FileRow f){HistoryLabel.Text="Select a file";return;}
         HistoryLabel.Text=f.Path;
-        try{var history=await Service.History(f.Path);if(generation==historyGeneration)HistoryGrid.ItemsSource=history;}
+        try{var history=await Service.History(f.Path);if(generation==historyGeneration){
+            HistoryGrid.ItemsSource=history;
+            if(history.Count==0)HistoryLabel.Text="No remote versions for "+f.Name;
+        }}
         catch(Exception ex){if(generation==historyGeneration)HistoryLabel.Text="History unavailable: "+ex.Message;}
     }
     async void Export_Click(object sender,RoutedEventArgs e){
@@ -248,7 +307,7 @@ public sealed class SettingsDialog : ScrollableDialog
         var buttons=Actions;
         void Save(bool configure){if(!Directory.Exists(repo.Text.Trim())||string.IsNullOrWhiteSpace(git.Text)||string.IsNullOrWhiteSpace(remote.Text)){MessageBox.Show(this,"Enter a valid repository and Git settings.");return;}Result=new(repo.Text.Trim(),git.Text.Trim(),remote.Text.Trim(),ext.Text.Trim());Configure=configure;DialogResult=true;}
         var apply=new Button{Content="Configure & Save"};apply.Click+=(_,_)=>Save(true);buttons.Children.Add(apply);
-        var save=new Button{Content="Save settings"};save.Click+=(_,_)=>Save(false);buttons.Children.Add(save);
+        var save=new Button{Content="Save settings",Style=(Style)FindResource("Accent")};save.Click+=(_,_)=>Save(false);buttons.Children.Add(save);
         AddCancel();
     }
 }
@@ -257,8 +316,8 @@ public sealed class CommentDialog : ScrollableDialog {
     public string Comment=>text.Text;
     public CommentDialog() : base(480,260) {
         Title="Check in files";
-        var panel=Fields;panel.Children.Add(new TextBlock{Text="Check-in comment (optional)",FontWeight=FontWeights.SemiBold});text.MinHeight=90;text.AcceptsReturn=true;text.TextWrapping=TextWrapping.Wrap;text.Margin=new Thickness(0,10,0,15);panel.Children.Add(text);
-        var btn=new Button{Content="Commit, push & unlock",HorizontalAlignment=HorizontalAlignment.Right,Background=System.Windows.Media.Brushes.White};btn.Click+=(_,_)=>DialogResult=true;Actions.Children.Add(btn);
+        var panel=Fields;panel.Children.Add(new TextBlock{Text="Check-in comment (optional)",FontWeight=FontWeights.SemiBold});text.Padding=new Thickness(8);text.MinHeight=90;text.AcceptsReturn=true;text.TextWrapping=TextWrapping.Wrap;text.Margin=new Thickness(0,10,0,15);panel.Children.Add(text);
+        var btn=new Button{Content="Commit, push & unlock",HorizontalAlignment=HorizontalAlignment.Right,Style=(Style)FindResource("Accent")};btn.Click+=(_,_)=>DialogResult=true;Actions.Children.Add(btn);
         AddCancel();
     }
 }
