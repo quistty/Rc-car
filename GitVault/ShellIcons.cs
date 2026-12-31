@@ -16,7 +16,7 @@ public sealed class ShellIcons : IValueConverter
     public static ImageSource? Folder => Icon("", true);
 
     public object? Convert(object value, Type targetType, object parameter, CultureInfo culture)
-        => value is string name ? Icon(Path.GetExtension(name), false) : null;
+        => value is FileRow row ? (row.IsFolder ? Folder : Icon(Path.GetExtension(row.Name), false)) : null;
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
         => throw new NotSupportedException();

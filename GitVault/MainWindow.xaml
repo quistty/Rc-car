@@ -66,7 +66,7 @@
       <Button DockPanel.Dock="Right" Click="ClearFilter_Click" Style="{StaticResource PathButton}" ToolTip="Clear search (Esc)" AutomationProperties.Name="Clear search">✕</Button>
       <Grid>
        <TextBox x:Name="Filter" AutomationProperties.Name="Search this folder" Background="Transparent" BorderThickness="0"
-                TextChanged="Filter_Changed" VerticalContentAlignment="Center" ToolTip="Search file names in this folder (Ctrl+F)"/>
+                TextChanged="Filter_Changed" VerticalContentAlignment="Center" ToolTip="Search items in this folder (Ctrl+F)"/>
        <TextBlock x:Name="Hint" Text="Search this folder" Margin="9,0" Foreground="#657584" IsHitTestVisible="False" VerticalAlignment="Center"/>
       </Grid>
      </DockPanel>
@@ -106,13 +106,13 @@
        </Style.Triggers>
       </Style>
      </DataGrid.RowStyle>
-     <DataGrid.ContextMenu><ContextMenu><MenuItem Header="Open file" Click="Open_Click"/><Separator/><MenuItem Header="Check Out" Click="Checkout_Click"/><MenuItem Header="Check In" Click="Checkin_Click"/><MenuItem Header="Cancel Checkout" Click="Cancel_Click"/></ContextMenu></DataGrid.ContextMenu>
+     <DataGrid.ContextMenu><ContextMenu><MenuItem Header="Open" Click="Open_Click"/><Separator/><MenuItem Header="Check Out" Click="Checkout_Click"/><MenuItem Header="Check In" Click="Checkin_Click"/><MenuItem Header="Cancel Checkout" Click="Cancel_Click"/></ContextMenu></DataGrid.ContextMenu>
      <DataGrid.Columns>
       <DataGridTemplateColumn Header="Name" Width="2*" MinWidth="238" CanUserResize="True">
        <DataGridTemplateColumn.CellTemplate>
         <DataTemplate>
          <DockPanel>
-          <Image Source="{Binding Name, Converter={StaticResource FileIcon}}" Width="16" Height="16" Margin="0,0,9,0"/>
+          <Image Source="{Binding Converter={StaticResource FileIcon}}" Width="16" Height="16" Margin="0,0,9,0"/>
           <TextBlock Text="{Binding Name}" ToolTip="{Binding Name}" TextTrimming="CharacterEllipsis"/>
          </DockPanel>
         </DataTemplate>
