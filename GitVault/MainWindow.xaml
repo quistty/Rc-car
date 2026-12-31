@@ -74,10 +74,10 @@
     <Button Tag="&#xE72C;" Style="{StaticResource PathButton}" Click="Refresh_Click" ToolTip="Reload files and lock status (F5)">Refresh</Button>
     <Button Tag="&#xE896;" Style="{StaticResource PathButton}" Click="Latest_Click" ToolTip="Update this branch with the latest remote commits">Get Latest</Button>
     <Border Width="1" Height="22" Margin="10,0,14,0" Background="#E9EDF3"/>
-    <StackPanel x:Name="FileActions" Orientation="Horizontal" IsEnabled="False">
-     <Button Tag="&#xE785;" Style="{StaticResource Accent}" Click="Checkout_Click" ToolTip="Lock selected files for editing">Check Out</Button>
-     <Button Tag="&#xE898;" Click="Checkin_Click" ToolTip="Commit and push selected files, then release your locks">Check In</Button>
-     <Button Tag="&#xE7A7;" Style="{StaticResource PathButton}" Click="Cancel_Click" ToolTip="Discard selected edits and release your locks after confirmation">Cancel Checkout</Button>
+    <StackPanel Orientation="Horizontal">
+     <Button x:Name="CheckoutButton" IsEnabled="False" Tag="&#xE785;" Style="{StaticResource Accent}" Click="Checkout_Click" ToolTip="Lock selected files for editing">Check Out</Button>
+     <Button x:Name="CheckinButton" IsEnabled="False" Tag="&#xE898;" Click="Checkin_Click" ToolTip="Review selected files or clear selection for all eligible files">Check In</Button>
+     <Button x:Name="CancelButton" IsEnabled="False" Tag="&#xE7A7;" Style="{StaticResource PathButton}" Click="Cancel_Click" ToolTip="Discard selected edits and release your locks after confirmation">Cancel Checkout</Button>
     </StackPanel>
    </DockPanel>
   </Border>
