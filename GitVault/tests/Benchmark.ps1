@@ -1,4 +1,4 @@
-param([string]$Source="$PSScriptRoot\..")
+param([string]$Source="$PSScriptRoot\..",[switch]$Baseline)
 $ErrorActionPreference='Stop'
 $dir=Join-Path ([IO.Path]::GetTempPath()) ("GitVault-bench-"+[guid]::NewGuid())
 New-Item -ItemType Directory $dir | Out-Null
@@ -14,7 +14,8 @@ try {
     $p=Join-Path $dir 'GitService.cs'
     $s=[IO.File]::ReadAllText($p)
     [IO.File]::WriteAllText($p,$s.Replace('if (!p.Start())','using var sample = new Sample(args); if (!p.Start())'))
-    dotnet run -c Release
+    if($Baseline){dotnet run -c Release -p:DefineConstants=BASELINE}
+    else {dotnet run -c Release}
     Get-Content results.txt
     if($LASTEXITCODE -ne 0 -or (Get-Content results.txt -Tail 1) -ne 'PASS'){throw 'Scenario failed'}
 } finally {Pop-Location}

@@ -40,7 +40,7 @@ public partial class MainWindow {
             else if(url.EndsWith("/unlock")){
                 var key=held.Single(k=>k.Value==url.Split('/')[^2]).Key;
                 answer=new{@lock=Entry(key)};held.Remove(key);
-            }else if(req.HttpMethod=="GET")answer=new{locks=held.Keys.Select(Entry)};
+            }else if(req.HttpMethod=="GET")answer=new{locks=held.Keys.Where(key=>req.QueryString["path"] is not string filter || key==filter).Select(Entry)};
             else {
                 using var json=await JsonDocument.ParseAsync(req.InputStream);
                 string path=json.RootElement.GetProperty("path").GetString()!;
@@ -54,6 +54,46 @@ public partial class MainWindow {
             await res.OutputStream.WriteAsync(bytes);
         }
     }
+#if !BASELINE
+    async Task CheckWorkflows(){
+        held.Clear();
+        var g=Service;
+        const string nested="Parts/Sub/Panel.custom", denied="Parts/denied.custom", other="Parts/Team.custom";
+        Directory.CreateDirectory(g.Abs("Parts/Sub"));
+        File.AppendAllText(g.Abs(".gitattributes"),"*.custom lockable\nParts/ignored.custom -lockable\n");
+        foreach(var p in new[]{nested,denied,other,"Parts/ignored.custom","Parts/notes.txt"})
+            File.WriteAllText(g.Abs(p),"first");
+        await g.Run("add","."); await g.Run("commit","-m","Nested");await g.Run("push","origin","main");
+        held[other]="other";
+        await Refresh();g=Service;
+        var dir=FilesGrid.Items.Cast<FileRow>().Single(r=>r.IsFolder && r.Path=="Parts");
+        var paths=Expand([dir]);
+        Assert(paths.Length==3 && paths.Contains(nested),"Recursive filter");
+        FilesGrid.SelectedItem=dir;Open_Click(this,null!);
+        Assert(folder=="Parts" && FilesGrid.Items.Count==3,"Folder navigation");
+        var result=await g.Checkout([..paths,"Parts/ignored.custom"]);
+        Assert(result.Failed.Count==3 && result.Acquired.SequenceEqual([nested]) && !held.ContainsKey("Parts/ignored.custom"),"Partial checkout");
+        Assert((await g.Checkout([nested])).Skipped.Count==1,"Already mine");
+        File.WriteAllText(g.Abs(nested),"updated");
+        File.WriteAllText(g.Abs("new.custom"),"new");
+        File.WriteAllText(g.Abs("~$new.custom"),"temporary");
+        File.WriteAllText(g.Abs("notes.txt"),"staged");
+        await g.Run("add","notes.txt");
+        var eligible=await g.EligibleCheckin();
+        Assert(eligible.Length==2 && eligible.Contains(nested) && eligible.Contains("new.custom"),"Eligible selection");
+        var before=(await g.Run("rev-parse","HEAD")).Trim();
+        await g.Run("remote","set-url","--push","origin","../missing-remote");
+        try{await g.Checkin(eligible,"Bulk");throw new Exception("Expected failed push");}
+        catch(InvalidOperationException ex) when(ex.Message.Contains("git push")){}
+        Assert(held.ContainsKey(nested) && File.ReadAllText(g.Abs(nested))=="updated","Preserve edits and locks");
+        await g.Run("remote","set-url","--push","origin","../origin100");
+        await g.Checkin(eligible,"Retry");
+        Assert(!held.ContainsKey(nested) && held[other]=="other","Release only our locks");
+        Assert((await g.Run("rev-list","--count",before+"..origin/main")).Trim()=="1","Single commit");
+        Assert((await g.Run("diff","--cached","--name-only")).Trim()=="notes.txt","Preserve unrelated index");
+        Log("Workflow checks passed");
+    }
+#endif
     async Task Benchmark(){
         try{
             var probe=new TcpListener(IPAddress.Loopback,0);
@@ -83,17 +123,28 @@ public partial class MainWindow {
                 Sample.Read();
                 SetBusy(true);
                 var sw=Stopwatch.StartNew();
+#if BASELINE
                 await Service.Checkout(paths);
+#else
+                var result=await Service.Checkout(paths);
+#endif
                 Log($"{n} checkout {sw.ElapsedMilliseconds} ms, {Sample.Read()}");
                 Assert(held.Count==n && paths.All(held.ContainsKey),"Missing locks");
                 sw.Restart();
+#if BASELINE
                 await Refresh();
+#else
+                await ReloadCheckout(result);
+#endif
                 SetBusy(false);
                 await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle);
                 Log($"{n} refresh {sw.ElapsedMilliseconds} ms, {Sample.Read()}");
                 Assert(all.All(f=>f.Mine),"Ownership mismatch");
                 if(worker.IsFaulted)await worker;
             }
+#if !BASELINE
+            await CheckWorkflows();
+#endif
             Log("PASS");
         }catch(Exception ex){Log(ex.ToString());}
         Close();

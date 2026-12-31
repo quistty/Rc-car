@@ -108,6 +108,7 @@ public sealed class GitService(VaultSettings s)
         if(theirs.ValueKind==JsonValueKind.Array) Add(theirs,false);
         return result;
     }
+
     public HashSet<string> Folders { get; } = new(StringComparer.Ordinal);
 
     async Task<HashSet<string>> LockablePaths(IEnumerable<string> paths){
@@ -131,35 +132,53 @@ public sealed class GitService(VaultSettings s)
         return result;
     }
 
-    async Task<string> ObjectAt(string rev,string path) {
-        var output=await Run("ls-tree","-z",rev,"--",path);
-        var first=Split0(output).FirstOrDefault();
-        return first?.Split('\t')[0].Split(' ').Last()??"";
+    // A path-limited log simplifies merges differently for each path.
+    // Preserve those exact counts for merged histories and reuse them after locking.
+    readonly Dictionary<string,Dictionary<string,int>> counts=new();
+    async Task<Dictionary<string,int>> Counts(string revision,IEnumerable<string> paths){
+        if(!counts.TryGetValue(revision,out var values)){
+            values=new(StringComparer.Ordinal);
+            if((await Run("rev-list","--merges","-1",revision)).Length==0){
+                foreach(var name in Split0(await Run("log","--format=","--no-renames","--name-only","-z",revision)))
+                    values[name]=values.GetValueOrDefault(name)+1;
+            }
+            counts.Add(revision,values);
+        }
+        foreach(var path in paths)
+            if(!values.ContainsKey(path))
+                values[path]=int.Parse((await Run("rev-list","--count",revision,"--",path)).Trim());
+        return values;
     }
-    async Task<int> Count(string rev,string p) => int.Parse((await Run("rev-list","--count",rev,"--",p)).Trim());
-    public async Task<List<FileRow>> List() {
-        var locks=await Locks();
+
+    public async Task<List<FileRow>> List(Dictionary<string,LockInfo>? verified=null){
+        var locks=verified??await Locks();
         var tracked=Split0(await Run("ls-files","-z")).ToHashSet(StringComparer.Ordinal);
         var others=Split0(await Run("ls-files","--others","--exclude-standard","-z")).ToHashSet(StringComparer.Ordinal);
-        var remote=Split0(await Run("ls-tree","-r","--name-only","-z",Upstream));
+        var revisions=(await Run("rev-parse","HEAD",Upstream)).Split('\n',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries);
+        var localTree=await Tree(revisions[0]);
+        var remote=revisions[0]==revisions[1]?localTree:await Tree(revisions[1]);
         var dirty=Split0(await Run("diff","--name-only","-z","HEAD","--")).ToHashSet(StringComparer.Ordinal);
-        var paths=tracked.Union(others).Union(remote).ToArray();
+        var paths=tracked.Union(others).Union(remote.Keys).ToArray();
         Folders.Clear();
         foreach(var path in paths){
             int slash=path.LastIndexOf('/');
             if(slash>0)Folders.Add(path[..slash]);
         }
         var visible=await LockablePaths(paths);
+        var localCounts=await Counts(revisions[0],visible.Where(localTree.ContainsKey));
+        var remoteCounts=await Counts(revisions[1],visible.Where(remote.ContainsKey));
         var list=new List<FileRow>();
         foreach(var p in visible.OrderBy(x=>x,StringComparer.OrdinalIgnoreCase)){
             var full=Abs(p); var f=new FileInfo(full); var isTracked=tracked.Contains(p);
-            var localObj=await ObjectAt("HEAD",p); var remoteObj=await ObjectAt(Upstream,p);
-            var current=localObj==remoteObj; var local=localObj==""?0:await Count("HEAD",p); var rv=remoteObj==""?0:await Count(Upstream,p);
-            locks.TryGetValue(p,out var l); bool mine=l?.Mine??false, other=l!=null&&!mine, lockable=true;
-            if(lockable&&isTracked&&f.Exists&&!mine&&!dirty.Contains(p)&&!f.IsReadOnly) { f.IsReadOnly=true; }
-            var states=new List<string>(); if(l!=null)states.Add(mine?"By you":"By teammate"); else states.Add(lockable?"Available":"No lock required");
+            if(f.Exists && f.Attributes.HasFlag(FileAttributes.ReparsePoint))continue;
+            var current=localTree.GetValueOrDefault(p)==remote.GetValueOrDefault(p);
+            int local=localCounts.GetValueOrDefault(p),rv=remoteCounts.GetValueOrDefault(p);
+            locks.TryGetValue(p,out var l);
+            bool mine=l?.Mine??false,other=l!=null&&!mine;
+            if(isTracked && f.Exists && !dirty.Contains(p) && f.IsReadOnly==mine) f.IsReadOnly=!mine;
+            var states=new List<string>{mine?"By you":other?"By teammate":"Available"};
             if(!current) states.Add("Outdated"); if(dirty.Contains(p))states.Add("Modified"); if(others.Contains(p))states.Add("Untracked"); if(!f.Exists)states.Add("Not local");
-            list.Add(new(p,Path.GetFileName(p),string.Join(" · ",states),other||!current?"#9A6700":mine||dirty.Contains(p)?"#0969DA":"#1A7F37",l?.Owner??"",l?.At??"",$"{local}/{rv}",Path.GetExtension(p).TrimStart('.'),f.Exists?$"{f.Length/1024.0:0.0} KB":"—",f.Exists?f.LastWriteTime.ToString("yyyy-MM-dd HH:mm"):"—",f.Exists,isTracked,mine,other,lockable,current));
+            list.Add(new(p,Path.GetFileName(p),string.Join(" · ",states),other||!current?"#9A6700":mine||dirty.Contains(p)?"#0969DA":"#1A7F37",l?.Owner??"",l?.At??"",$"{local}/{rv}",Path.GetExtension(p).TrimStart('.'),f.Exists?$"{f.Length/1024.0:0.0} KB":"—",f.Exists?f.LastWriteTime.ToString("yyyy-MM-dd HH:mm"):"—",f.Exists,isTracked,mine,other,true,current));
         }
         return list;
     }
@@ -173,6 +192,7 @@ public sealed class GitService(VaultSettings s)
         }
         return revisions.Select((r,i)=>r with {Number=revisions.Count-i}).ToList();
     }
+
     public async Task<CheckoutResult> Checkout(string[] paths,Action<int,int>? progress=null){
         await Fetch();
         var refs=(await Run("rev-parse","HEAD",Upstream)).Split('\n',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries);
