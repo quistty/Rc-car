@@ -13,6 +13,7 @@ public sealed record VaultSettings(string Repository, string Git, string Remote,
 public sealed record LockInfo(string Path, string Owner, string At, bool Mine);
 public sealed record Revision(int Number, string Author, string Date, string Hash, string Path);
 public sealed record FileRow(string Path, string Name, string Status, string Color, string Owner, string LockedAt, string Versions, string Type, string Size, string Modified, bool Exists, bool Tracked, bool Mine, bool Other, bool Lockable, bool RemoteCurrent, bool IsFolder=false);
+public sealed record CheckoutResult(List<string> Acquired,List<string> Skipped,List<string> Failed,Dictionary<string,LockInfo> Locks);
 public sealed class GitService(VaultSettings s)
 {
     public VaultSettings Settings => s;
@@ -172,21 +173,52 @@ public sealed class GitService(VaultSettings s)
         }
         return revisions.Select((r,i)=>r with {Number=revisions.Count-i}).ToList();
     }
-    public async Task Checkout(string[] paths) {
+    public async Task<CheckoutResult> Checkout(string[] paths,Action<int,int>? progress=null){
         await Fetch();
-        if ((await Run("rev-parse","HEAD")).Trim() != (await Run("rev-parse",Upstream)).Trim())
+        var refs=(await Run("rev-parse","HEAD",Upstream)).Split('\n',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries);
+        if(refs[0]!=refs[1])
             throw new InvalidOperationException($"Check Out requires the same commit as {s.Remote}/{Branch}. Get Latest if behind, or publish local commits first.");
+        var selected=paths.Distinct(StringComparer.Ordinal).ToArray();
+        var allowed=await LockablePaths(selected);
+        var tree=await Tree(refs[0]);
         var locks=await Locks();
-        var allowed=await LockablePaths(paths);
-        foreach(var p in paths) {
-            if(!allowed.Contains(p)) throw new InvalidOperationException($"{p}: this extension does not require a lock.");
-            if(!File.Exists(Abs(p))||await ObjectAt("HEAD",p)==""||await ObjectAt("HEAD",p)!=await ObjectAt(Upstream,p)) throw new InvalidOperationException($"{p}: get the latest version first.");
-            if(locks.TryGetValue(p,out var l)&&!l.Mine) throw new InvalidOperationException($"{p}: locked by {l.Owner}.");
-            var attr=await Run("check-attr","lockable","--",p);
-            if(!attr.TrimEnd().EndsWith(": set",StringComparison.Ordinal)) throw new InvalidOperationException($"{p}: configure and commit .gitattributes first in Settings.");
+        var pending=new List<string>();
+        var skipped=new List<string>();
+        var failed=new List<string>();
+        foreach(var p in selected){
+            if(!allowed.Contains(p))failed.Add($"{p} — not lockable");
+            else if(!tree.ContainsKey(p)||!File.Exists(Abs(p))||File.GetAttributes(Abs(p)).HasFlag(FileAttributes.ReparsePoint))
+                failed.Add($"{p} — requires a published local file");
+            else if(!locks.TryGetValue(p,out var owner))pending.Add(p);
+            else if(owner.Mine)skipped.Add(p);
+            else failed.Add($"{p} — locked by {owner.Owner}");
         }
-        foreach(var p in paths) { if(!locks.ContainsKey(p)) await Run("lfs","lock","--remote",s.Remote,"--",p); File.SetAttributes(Abs(p),File.GetAttributes(Abs(p))&~FileAttributes.ReadOnly); }
+        // Git LFS processes share lockcache.db. Concurrent writers can corrupt it.
+        var errors=new Dictionary<string,string>();
+        int done=0;
+        foreach(var path in pending){
+            if(done%10==0)await CheckBranch();
+            try{await Run("lfs","lock","--remote",s.Remote,"--",path);}
+            catch(Exception ex){errors[path]=ex.Message;}
+            done++;
+            progress?.Invoke(done,pending.Count);
+        }
+        await CheckBranch();
+        if(pending.Count>0)locks=await Locks();
+        var acquired=new List<string>();
+        foreach(var p in pending){
+            if(!locks.TryGetValue(p,out var owner)||!owner.Mine){
+                failed.Add($"{p} — "+(owner!=null?$"locked by {owner.Owner}":errors.GetValueOrDefault(p,"ownership not verified")));
+                continue;
+            }
+            try{
+                File.SetAttributes(Abs(p),File.GetAttributes(Abs(p))&~FileAttributes.ReadOnly);
+                acquired.Add(p);
+            }catch(Exception ex){failed.Add($"{p} — locked but cannot enable editing: {ex.Message}");}
+        }
+        return new(acquired,skipped,failed,locks);
     }
+
     public async Task<string[]> EligibleCheckin(){
         await Fetch();
         var locks=await Locks();
@@ -271,7 +303,8 @@ public sealed class GitService(VaultSettings s)
         if ((await Run("status","--porcelain","--",path)).Length != 0)
             throw new InvalidOperationException("File has local changes. Check in or cancel first.");
         var bytes = await RevisionBytes(revision);
-        await Checkout([path]);
+        var checkout=await Checkout([path]);
+        if(checkout.Failed.Count>0)throw new InvalidOperationException(checkout.Failed[0]);
         if ((await Run("status","--porcelain","--",path)).Length != 0)
             throw new InvalidOperationException("File has local changes. Check in or cancel first.");
         var temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";

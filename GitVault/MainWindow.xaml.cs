@@ -40,7 +40,7 @@ public partial class MainWindow : Window
     }
     void UpdateActions(){
         var rows=SelectedRows();
-        CheckoutButton.IsEnabled=!busy && rows.Length>0 && rows.All(r=>!r.IsFolder);
+        CheckoutButton.IsEnabled=!busy && rows.Length>0;
         CancelButton.IsEnabled=!busy && rows.Length>0 && rows.All(r=>!r.IsFolder && r.Mine);
         CheckinButton.IsEnabled=!busy && git!=null && rows.All(r=>!r.IsFolder);
         CheckinButton.Content=rows.Length==0?"Check In All":"Check In";
@@ -227,10 +227,30 @@ public partial class MainWindow : Window
     }
     async void Refresh_Click(object sender,RoutedEventArgs e)=>await Execute(Refresh,"Refreshed");
     async void Latest_Click(object sender,RoutedEventArgs e)=>await Execute(async()=>{await Service.Latest();await Refresh();},"Latest retrieved");
+    string[] Expand(IEnumerable<FileRow> selection){
+        var rows=selection.ToArray();
+        var prefixes=rows.Where(r=>r.IsFolder).Select(r=>r.Path+"/").ToArray();
+        return rows.Where(r=>!r.IsFolder).Select(r=>r.Path)
+            .Union(all.Where(f=>prefixes.Any(prefix=>f.Path.StartsWith(prefix,StringComparison.Ordinal))).Select(f=>f.Path))
+            .ToArray();
+    }
     async void Checkout_Click(object sender,RoutedEventArgs e){
-        var paths=SelectedRows().Where(f=>!f.IsFolder).Select(f=>f.Path).ToArray();
-        if(paths.Length==0)return;
-        await Execute(async()=>{await Service.Checkout(paths);await Refresh();},"Checked out");
+        if(busy)return;
+        var rows=SelectedRows();
+        var paths=Expand(rows);
+        if(paths.Length==0){MessageBox.Show(this,"Select a file or folder containing lockable files.");return;}
+        if(rows.Any(r=>r.IsFolder) && !Confirm($"Check out {paths.Length} files including all nested folders?"))return;
+        CheckoutResult? report=null;
+        await Execute(async()=>{
+            report=await Service.Checkout(paths,(done,total)=>StatusLabel.Text=$"Working… Checking out {done} of {total}");
+            await Refresh();
+        },"Checkout complete");
+        if(report!=null){
+            string summary=$"{report.Acquired.Count} checked out   ·   {report.Skipped.Count} already yours   ·   {report.Failed.Count} failed";
+            if(report.Failed.Count>0 || paths.Length>1 || rows.Any(r=>r.IsFolder)){
+                new CheckoutDialog(summary,report){Owner=this}.ShowDialog();
+            }
+        }
     }
     async void Checkin_Click(object sender,RoutedEventArgs e){
         if(busy)return;
@@ -263,7 +283,7 @@ public partial class MainWindow : Window
         UpdateActions();
         if(FilesGrid.SelectedItems.Count>1){HistoryLabel.Text="Select one file to see its versions";return;}
         if(busy||FilesGrid.SelectedItem is not FileRow f){HistoryLabel.Text="Select a file";return;}
-        if(f.IsFolder){HistoryLabel.Text="Folder selected";return;}
+        if(f.IsFolder){HistoryLabel.Text="Folder selected. Check Out includes all subfolders.";return;}
         HistoryLabel.Text=f.Path;
         try{var history=await Service.History(f.Path);if(generation==historyGeneration){
             HistoryGrid.ItemsSource=history;
@@ -346,5 +366,15 @@ public sealed class CommentDialog : ScrollableDialog {
         var panel=Fields;panel.Children.Add(new TextBlock{Text="Check-in comment (optional)",FontWeight=FontWeights.SemiBold});text.Padding=new Thickness(8);text.MinHeight=90;text.AcceptsReturn=true;text.TextWrapping=TextWrapping.Wrap;text.Margin=new Thickness(0,10,0,15);panel.Children.Add(text);
         var btn=new Button{Content="Commit, push & unlock",HorizontalAlignment=HorizontalAlignment.Right,Style=(Style)FindResource("Accent")};btn.Click+=(_,_)=>DialogResult=true;Actions.Children.Add(btn);
         AddCancel();
+    }
+}
+public sealed class CheckoutDialog : ScrollableDialog {
+    public CheckoutDialog(string summary,CheckoutResult report):base(650,435){
+        Title="Checkout results";
+        Fields.Children.Add(new TextBlock{Text=summary,TextWrapping=TextWrapping.Wrap,FontWeight=FontWeights.SemiBold});
+        var lines=report.Failed.Select(p=>"Failed   "+p).Concat(report.Skipped.Select(p=>"Already yours   "+p))
+            .Concat(report.Acquired.Select(p=>"Checked out   "+p));
+        Fields.Children.Add(new ListBox{ItemsSource=lines,Height=275,Margin=new Thickness(0,12,0,0)});
+        Actions.Children.Add(new Button{Content="Close",IsCancel=true});
     }
 }
