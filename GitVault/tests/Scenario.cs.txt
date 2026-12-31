@@ -1,0 +1,101 @@
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text.Json;
+using System.Windows.Threading;
+
+namespace GitVault;
+sealed class Sample(string[] args):IDisposable {
+    static readonly object gate=new();
+    static int git,lfs;
+    static double gitMs,lfsMs;
+    readonly Stopwatch time=Stopwatch.StartNew();
+    public void Dispose(){
+        lock(gate){
+            var ms=time.Elapsed.TotalMilliseconds;
+            if(args[0]=="lfs"){lfs++;lfsMs+=ms;}else{git++;gitMs+=ms;}
+            File.AppendAllText("commands.tsv",$"{args[0]}\t{(args[0]=="lfs"?args[1]:"")}\t{ms:F1}\n");
+        }
+    }
+    public static string Read(){
+        string result=$"{git} Git / {gitMs:F0} ms, {lfs} LFS / {lfsMs:F0} ms";
+        git=lfs=0; gitMs=lfsMs=0;return result;
+    }
+}
+public partial class MainWindow {
+    readonly Dictionary<string,string> held=new();
+    static void Log(string message)=>File.AppendAllText("results.txt",message+"\n");
+    static void Assert(bool good,string message){if(!good)throw new Exception(message);}
+    async Task Serve(HttpListener server){
+        while(server.IsListening){
+            var context=await server.GetContextAsync();
+            var req=context.Request;
+            using var res=context.Response;
+            var url=req.Url!.AbsolutePath;
+            object Entry(string path)=>new{id=held[path],path,owner=new{name=held[path]=="other"?"Team":"Me"},locked_at="2026-01-01T00:00:00Z"};
+            object answer;
+            if(url.EndsWith("/verify"))
+                answer=new{ours=held.Keys.Where(p=>held[p]!="other").Select(Entry),theirs=held.Keys.Where(p=>held[p]=="other").Select(Entry)};
+            else if(url.EndsWith("/unlock")){
+                var key=held.Single(k=>k.Value==url.Split('/')[^2]).Key;
+                answer=new{@lock=Entry(key)};held.Remove(key);
+            }else if(req.HttpMethod=="GET")answer=new{locks=held.Keys.Select(Entry)};
+            else {
+                using var json=await JsonDocument.ParseAsync(req.InputStream);
+                string path=json.RootElement.GetProperty("path").GetString()!;
+                if(path.Contains("denied") || !held.TryAdd(path,Guid.NewGuid().ToString("N"))){
+                    res.StatusCode=409;answer=new{message="Conflict"};
+                }else {res.StatusCode=201;answer=new{@lock=Entry(path)};}
+            }
+            res.ContentType="application/vnd.git-lfs+json";
+            byte[] bytes=JsonSerializer.SerializeToUtf8Bytes(answer);
+            res.ContentLength64=bytes.Length;
+            await res.OutputStream.WriteAsync(bytes);
+        }
+    }
+    async Task Benchmark(){
+        try{
+            var probe=new TcpListener(IPAddress.Loopback,0);
+            probe.Start();int port=((IPEndPoint)probe.LocalEndpoint).Port;probe.Stop();
+            using var server=new HttpListener();
+            string endpoint=$"http://127.0.0.1:{port}/";
+            server.Prefixes.Add(endpoint);server.Start();
+            var worker=Serve(server);
+            foreach(int n in new[]{1,10,50,100}){
+                held.Clear();
+                string repo=Directory.CreateDirectory("repo"+n).FullName;
+                settings=VaultSettings.Default with {Repository=repo};
+                git=new(settings);
+                await git.Run("init","-b","main");
+                await git.Run("config","user.name","Fixture");
+                await git.Run("config","user.email","test@example.invalid");
+                await git.Run("config","commit.gpgsign","false");
+                await git.Run("config","core.hooksPath",Directory.CreateDirectory("hooks"+n).FullName);
+                await git.Run("config","lfs.url",endpoint+"info/lfs");
+                await git.Run("init","--bare","../origin"+n);
+                await git.Run("remote","add","origin","../origin"+n);
+                File.WriteAllText(git.Abs(".gitattributes"),"*.SLDPRT lockable\n");
+                var paths=Enumerable.Range(1,n).Select(i=>$"Part {i}.SLDPRT").ToArray();
+                foreach(var p in paths)File.WriteAllText(git.Abs(p),"test");
+                await git.Run("add",".");await git.Run("commit","-m","Fixture");await git.Run("push","origin","main");
+                await Refresh();
+                Sample.Read();
+                SetBusy(true);
+                var sw=Stopwatch.StartNew();
+                await Service.Checkout(paths);
+                Log($"{n} checkout {sw.ElapsedMilliseconds} ms, {Sample.Read()}");
+                Assert(held.Count==n && paths.All(held.ContainsKey),"Missing locks");
+                sw.Restart();
+                await Refresh();
+                SetBusy(false);
+                await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle);
+                Log($"{n} refresh {sw.ElapsedMilliseconds} ms, {Sample.Read()}");
+                Assert(all.All(f=>f.Mine),"Ownership mismatch");
+                if(worker.IsFaulted)await worker;
+            }
+            Log("PASS");
+        }catch(Exception ex){Log(ex.ToString());}
+        Close();
+    }
+}
