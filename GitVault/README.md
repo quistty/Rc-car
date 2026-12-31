@@ -1,7 +1,7 @@
 # GitVault — initial Windows development build
 
 A WPF/C# graphical client for a single existing Git repository using Git LFS locks.
-No custom server, database, search, sorting, or preview.
+The client uses Git and Git LFS directly.
 
 ## Run from a clone on Windows x64
 
@@ -54,9 +54,31 @@ asks before publishing all committed work. Detached HEAD requires switching
 to a branch first. Finish edits and release locks before switching since
 LFS locks can affect the same file path across branches.
 
+## Files and folders
+Double-click a folder or press Enter to open it. Ctrl+F searches names within
+the current folder. GitVault shows files with the effective Git `lockable`
+attribute set, including nested .gitattributes overrides. Settings extensions
+are used when configuring attributes. Temporary SolidWorks `~$` files are
+excluded. Folders remain navigable even when their files are filtered out.
+
+Select folders and files together to check out their unique paths recursively.
+The confirmation includes the total across subfolders, including items hidden
+by the search. Review the results for teammate locks, skipped locks and failures.
+Refresh after a network error before retrying. Files must already be published
+to acquire a lock.
+
+Press Esc in the file list to clear selection. **Check In All** previews your
+existing locks (even unchanged files) and new lockable files across the whole
+repository, including files outside the current folder. Cancel the preview to
+make a narrower selection. A successful push releases your selected locks.
+Review any unlock errors separately. No empty commit is required for an
+unchanged checkout.
+
+See [checkout benchmark and test instructions](tests/Performance.md).
+
 ## Notes and limitations
-- Refresh fetches remote metadata and verified lock ownership without changing
-  the working copy; Get Latest uses a fast-forward-only merge. No auto polling.
+- Refresh fetches remote metadata and verified lock ownership and updates
+  read-only flags for clean files. Get Latest uses a fast-forward-only merge. No auto polling.
 - File version numbers count commits touching the current path. They are not
   immutable engineering revision designations. History is remote path history;
   renamed paths are not followed.

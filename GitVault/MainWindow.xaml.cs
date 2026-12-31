@@ -227,6 +227,13 @@ public partial class MainWindow : Window
     }
     async void Refresh_Click(object sender,RoutedEventArgs e)=>await Execute(Refresh,"Refreshed");
     async void Latest_Click(object sender,RoutedEventArgs e)=>await Execute(async()=>{await Service.Latest();await Refresh();},"Latest retrieved");
+    async Task ReloadCheckout(CheckoutResult result){
+        var rows=await Service.List(result.Locks);
+        historyGeneration++;
+        ClearBrowser();
+        all=rows;
+        BuildTree();
+    }
     string[] Expand(IEnumerable<FileRow> selection){
         var rows=selection.ToArray();
         var prefixes=rows.Where(r=>r.IsFolder).Select(r=>r.Path+"/").ToArray();
@@ -243,7 +250,7 @@ public partial class MainWindow : Window
         CheckoutResult? report=null;
         await Execute(async()=>{
             report=await Service.Checkout(paths,(done,total)=>StatusLabel.Text=$"Working… Checking out {done} of {total}");
-            await Refresh();
+            await ReloadCheckout(report);
         },"Checkout complete");
         if(report!=null){
             string summary=$"{report.Acquired.Count} checked out   ·   {report.Skipped.Count} already yours   ·   {report.Failed.Count} failed";
