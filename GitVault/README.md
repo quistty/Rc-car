@@ -11,6 +11,19 @@ includes .NET. If you cloned before enabling LFS, close GitVault and run
 `git lfs pull` in the repository to download the executable and CAD files.
 Use your own GitHub account for lock ownership.
 
+## Windows integration decision (issue #7)
+Keep GitVault as a portable, on-demand application. Use the file list for
+lock ownership and version information. Double-click uses the existing
+Windows file association without automatically checking out the file.
+GitVault needs no startup service, shell extension or installer.
+
+The investigation found that verifying remote locks took 1.33–1.41 seconds
+in three requests on the development PC. Querying GitHub during Explorer
+navigation would delay browsing, and cached status could go stale between
+manual refreshes. Windows also limits icon overlays, and the SolidWorks
+extensions already have registered property handlers on this PC.
+Keep Explorer registration and live status overlays out of this release.
+
 ## Build on Windows
 Install Git for Windows (including Git LFS) and .NET 10 SDK. GitVault runs Git
 in the background and uses existing Git Credential Manager sign-ins.
