@@ -120,6 +120,16 @@ public sealed class GitService(VaultSettings s)
         return result;
     }
 
+    async Task<Dictionary<string,string>> Tree(string rev){
+        var result=new Dictionary<string,string>(StringComparer.Ordinal);
+        foreach(var entry in Split0(await Run("ls-tree","-rz",rev))){
+            int tab=entry.IndexOf('\t');
+            if(entry.StartsWith("100",StringComparison.Ordinal))
+                result[entry[(tab+1)..]]=entry[..tab].Split(' ')[2];
+        }
+        return result;
+    }
+
     async Task<string> ObjectAt(string rev,string path) {
         var output=await Run("ls-tree","-z",rev,"--",path);
         var first=Split0(output).FirstOrDefault();
@@ -177,20 +187,28 @@ public sealed class GitService(VaultSettings s)
         }
         foreach(var p in paths) { if(!locks.ContainsKey(p)) await Run("lfs","lock","--remote",s.Remote,"--",p); File.SetAttributes(Abs(p),File.GetAttributes(Abs(p))&~FileAttributes.ReadOnly); }
     }
+    public async Task<string[]> EligibleCheckin(){
+        await Fetch();
+        var locks=await Locks();
+        var remote=await Tree(Upstream);
+        var local=Split0(await Run("ls-files","--cached","--others","--exclude-standard","-z"));
+        var allowed=await LockablePaths(local);
+        return allowed.Where(p=>File.Exists(Abs(p)) && !File.GetAttributes(Abs(p)).HasFlag(FileAttributes.ReparsePoint)
+            && (locks.TryGetValue(p,out var info)?info.Mine:!remote.ContainsKey(p)))
+            .OrderBy(p=>p,StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
     public async Task Checkin(string[] paths,string comment) {
-        await Fetch(); var locks=await Locks();
-        foreach(var p in paths) {
-            if(locks.TryGetValue(p,out var l)&&!l.Mine)throw new InvalidOperationException($"{p}: locked by another user.");
-            if((await LockablePaths([p])).Contains(p)) {
-                var attr=await Run("check-attr","lockable","--",p);
-                if(!attr.TrimEnd().EndsWith(": set",StringComparison.Ordinal))throw new InvalidOperationException($"{p}: configure and commit .gitattributes first.");
-                if(await ObjectAt(Upstream,p)!=""&&!locks.ContainsKey(p)) throw new InvalidOperationException($"{p}: check out first.");
-            }
-            else throw new InvalidOperationException($"{p}: not lockable.");
-            if(await ObjectAt("HEAD",p)!=await ObjectAt(Upstream,p)) {
-                // Retry is allowed below only for unpublished changes on selected paths.
-                if((await Run("rev-list","--count",$"HEAD..{Upstream}")).Trim()!="0") throw new InvalidOperationException("Remote changes exist. Resolve them before checking in.");
-            }
+        if(paths.Length==0)throw new InvalidOperationException("Select files to check in.");
+        await Fetch();
+        var locks=await Locks();
+        var allowed=await LockablePaths(paths);
+        var remote=await Tree(Upstream);
+        foreach(var p in paths){
+            if(!allowed.Contains(p))throw new InvalidOperationException($"{p}: not lockable.");
+            if(locks.TryGetValue(p,out var l)){
+                if(!l.Mine)throw new InvalidOperationException($"{p}: locked by {l.Owner}.");
+            }else if(remote.ContainsKey(p))throw new InvalidOperationException($"{p}: check out first.");
         }
         if((await Run("rev-list","--count",$"HEAD..{Upstream}")).Trim()!="0") throw new InvalidOperationException("Remote changes exist. Get Latest before checking in.");
         var ahead=Split0(await Run("log","--format=","--name-only","--no-renames","-z",$"{Upstream}..HEAD"));
@@ -201,13 +219,26 @@ public sealed class GitService(VaultSettings s)
             if ((await Run("diff","--name-only","-z","--",path)).Length != 0)
                 throw new InvalidOperationException($"{path}: staged and working copies differ. Resolve these edits before checking in.");
         foreach (var path in paths)
-            if (!File.Exists(Abs(path))) throw new InvalidOperationException($"Missing file: {path}. Check-in stopped to prevent deletion.");
+            if (!File.Exists(Abs(path)) || File.GetAttributes(Abs(path)).HasFlag(FileAttributes.ReparsePoint)) throw new InvalidOperationException($"Missing file: {path}. Check-in stopped to prevent deletion.");
         await CheckBranch();
-        await Run(new[]{"add","--"}.Concat(paths).ToArray());
-        var changes=Split0(await Run(new[]{"diff","--cached","--name-only","-z","--"}.Concat(paths).ToArray()));
-        if(changes.Length>0) await Run(new[]{"commit","-m",string.IsNullOrWhiteSpace(comment)?"Check in "+string.Join(", ",paths.Select(Path.GetFileName)):comment,"--"}.Concat(paths).ToArray());
+        var pathInput=Encoding.UTF8.GetBytes(string.Join('\0',paths)+"\0");
+        await Raw(["add","--pathspec-from-file=-","--pathspec-file-nul"],pathInput);
+        var changes=Split0(await Run("diff","--cached","--name-only","--no-renames","-z"));
+        if(changes.Intersect(paths,StringComparer.Ordinal).Any()){
+            var message=string.IsNullOrWhiteSpace(comment)?$"Check in {paths.Length} file(s)":comment;
+            await CheckBranch();
+            await Raw(["commit","--only","-m",message,"--pathspec-from-file=-","--pathspec-file-nul"],pathInput);
+        }
         await PushBranch();
-        foreach(var p in paths) { if(locks.TryGetValue(p,out var l)&&l.Mine) await Run("lfs","unlock","--remote",s.Remote,"--",p); if(File.Exists(Abs(p)))File.SetAttributes(Abs(p),File.GetAttributes(Abs(p))|FileAttributes.ReadOnly); }
+        var failures=new List<string>();
+        foreach(var p in paths){
+            try{
+                if(locks.TryGetValue(p,out var info)&&info.Mine)
+                    await Run("lfs","unlock","--remote",s.Remote,"--",p);
+                if(File.Exists(Abs(p)))File.SetAttributes(Abs(p),File.GetAttributes(Abs(p))|FileAttributes.ReadOnly);
+            }catch(Exception ex){failures.Add($"{p}: {ex.Message}");}
+        }
+        if(failures.Count>0)throw new InvalidOperationException("Push succeeded. Refresh to verify lock and file status.\n"+string.Join("\n",failures));
     }
     public async Task Cancel(string[] paths) {
         await Fetch();var locks=await Locks();

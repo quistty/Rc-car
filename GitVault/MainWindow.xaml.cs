@@ -39,15 +39,18 @@ public partial class MainWindow : Window
         UpdateActions();
     }
     void UpdateActions(){
-        FileActions.IsEnabled=!busy && FilesGrid.SelectedItems.Count>0 && FilesGrid.SelectedItems.Cast<FileRow>().All(f=>!f.IsFolder);
+        var rows=SelectedRows();
+        CheckoutButton.IsEnabled=!busy && rows.Length>0 && rows.All(r=>!r.IsFolder);
+        CancelButton.IsEnabled=!busy && rows.Length>0 && rows.All(r=>!r.IsFolder && r.Mine);
+        CheckinButton.IsEnabled=!busy && git!=null && rows.All(r=>!r.IsFolder);
+        CheckinButton.Content=rows.Length==0?"Check In All":"Check In";
         RevisionActions.IsEnabled=!busy && HistoryGrid.SelectedItem is Revision;
         int count=FilesGrid.Items.Count;
         int selected=FilesGrid.SelectedItems.Count;
         ItemCount.Text=(count==1?"1 item":$"{count} items")+(selected>0?$"   ·   {selected} selected":"");
     }
     GitService Service => git??throw new InvalidOperationException("Save repository settings and refresh the branch.");
-    string[] Selected()=>FilesGrid.SelectedItems.Cast<FileRow>().Where(f=>!f.IsFolder).Select(f=>f.Path).ToArray();
-    string[] RequireSelection(){var a=Selected();if(a.Length==0)throw new InvalidOperationException("Select at least one file.");return a;}
+    FileRow[] SelectedRows()=>FilesGrid.SelectedItems.Cast<FileRow>().ToArray();
     bool Confirm(string msg)=>MessageBox.Show(this,msg,"GitVault",MessageBoxButton.YesNo,MessageBoxImage.Warning)==MessageBoxResult.Yes;
     async Task Refresh() {
         var session=new GitService(settings);
@@ -188,6 +191,9 @@ public partial class MainWindow : Window
         if(e.Key==Key.F && Keyboard.Modifiers==ModifierKeys.Control){
             Filter.Focus();Filter.SelectAll();e.Handled=true;return;
         }
+        if(e.Key==Key.Escape && FilesGrid.IsKeyboardFocusWithin){
+            FilesGrid.UnselectAll();e.Handled=true;return;
+        }
         if(e.Key==Key.Escape && Filter.IsKeyboardFocusWithin){
             Filter.Clear();FilesGrid.Focus();e.Handled=true;return;
         }
@@ -221,15 +227,29 @@ public partial class MainWindow : Window
     }
     async void Refresh_Click(object sender,RoutedEventArgs e)=>await Execute(Refresh,"Refreshed");
     async void Latest_Click(object sender,RoutedEventArgs e)=>await Execute(async()=>{await Service.Latest();await Refresh();},"Latest retrieved");
-    async void Checkout_Click(object sender,RoutedEventArgs e)=>await Execute(async()=>{await Service.Checkout(RequireSelection());await Refresh();},"Checked out");
+    async void Checkout_Click(object sender,RoutedEventArgs e){
+        var paths=SelectedRows().Where(f=>!f.IsFolder).Select(f=>f.Path).ToArray();
+        if(paths.Length==0)return;
+        await Execute(async()=>{await Service.Checkout(paths);await Refresh();},"Checked out");
+    }
     async void Checkin_Click(object sender,RoutedEventArgs e){
-        if(busy)return;var paths=Selected();if(paths.Length==0)return;
-        var prompt=new CommentDialog(){Owner=this};
+        if(busy)return;
+        var rows=SelectedRows();
+        bool bulk=rows.Length==0;
+        if(rows.Any(r=>r.IsFolder)){MessageBox.Show(this,"Select individual files or clear the selection to check in all eligible files.");return;}
+        string[] paths=rows.Select(r=>r.Path).ToArray();
+        if(bulk){
+            var loaded=false;
+            await Execute(async()=>{paths=await Service.EligibleCheckin();loaded=true;},"Checked eligibility");
+            if(!loaded)return;
+            if(paths.Length==0){StatusLabel.Text="No eligible files to check in.";return;}
+        }
+        var prompt=new CommentDialog(paths,bulk){Owner=this};
         if(prompt.ShowDialog()!=true)return;
         await Execute(async()=>{await Service.Checkin(paths,prompt.Comment);await Refresh();},"Checked in");
     }
     async void Cancel_Click(object sender,RoutedEventArgs e){
-        if(busy)return;var paths=Selected();if(paths.Length==0||!Confirm("Discard uncommitted changes to the selected checked-out files and release your locks? A recovery copy will be saved in .git/GitVaultBackups."))return;
+        if(busy || SelectedRows().Any(r=>r.IsFolder))return;var paths=SelectedRows().Select(r=>r.Path).ToArray();if(paths.Length==0||!Confirm("Discard uncommitted changes to the selected checked-out files and release your locks? A recovery copy will be saved in .git/GitVaultBackups."))return;
         await Execute(async()=>{await Service.Cancel(paths);await Refresh();},"Checkout cancelled");
     }
     void Open_Click(object sender,RoutedEventArgs e){
@@ -319,8 +339,10 @@ public sealed class SettingsDialog : ScrollableDialog
 public sealed class CommentDialog : ScrollableDialog {
     readonly TextBox text=new();
     public string Comment=>text.Text;
-    public CommentDialog() : base(480,260) {
-        Title="Check in files";
+    public CommentDialog(string[] paths,bool bulk) : base(610,510) {
+        Title=bulk?"Check in all eligible files?":"Check in selected files";
+        Fields.Children.Add(new TextBlock{Text=bulk?$"Review all {paths.Length} files across the repository, including new files and your unchanged locks.":$"Review {paths.Length} selected files.",TextWrapping=TextWrapping.Wrap});
+        Fields.Children.Add(new ListBox{ItemsSource=paths,Height=185,Margin=new Thickness(0,10,0,14)});
         var panel=Fields;panel.Children.Add(new TextBlock{Text="Check-in comment (optional)",FontWeight=FontWeights.SemiBold});text.Padding=new Thickness(8);text.MinHeight=90;text.AcceptsReturn=true;text.TextWrapping=TextWrapping.Wrap;text.Margin=new Thickness(0,10,0,15);panel.Children.Add(text);
         var btn=new Button{Content="Commit, push & unlock",HorizontalAlignment=HorizontalAlignment.Right,Style=(Style)FindResource("Accent")};btn.Click+=(_,_)=>DialogResult=true;Actions.Children.Add(btn);
         AddCancel();
