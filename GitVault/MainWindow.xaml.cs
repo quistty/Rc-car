@@ -68,9 +68,9 @@ public partial class MainWindow : Window
     void BuildTree(){
         var root=new TreeViewItem{Header=Path.GetFileName(settings.Repository.TrimEnd('\\','/')),Tag="",IsExpanded=true};
         nodes.Add("",root);
-        foreach(var f in all){
-            var pieces=f.Path.Split('/');string prefix="";
-            for(int i=0;i<pieces.Length-1;i++){
+        foreach(var path in Service.Folders.OrderBy(p=>p,StringComparer.OrdinalIgnoreCase)){
+            var pieces=path.Split('/');string prefix="";
+            for(int i=0;i<pieces.Length;i++){
                 string next=prefix==""?pieces[i]:prefix+"/"+pieces[i];
                 if(!nodes.ContainsKey(next)){var item=new TreeViewItem{Header=pieces[i],Tag=next};nodes[next]=item;nodes[prefix].Items.Add(item);}prefix=next;
             }
@@ -136,7 +136,7 @@ public partial class MainWindow : Window
         FilesGrid.UnselectAll();
         FilesGrid.ItemsSource=files;
         EmptyLabel.Visibility=files.Count==0?Visibility.Visible:Visibility.Collapsed;
-        EmptyLabel.Text=query.Length>0?"No matching items in this folder":"No files in this folder.";
+        EmptyLabel.Text=query.Length>0?"No matching items in this folder":"No lockable files in this folder.";
         HistoryGrid.ItemsSource=null;
         HistoryLabel.Text="Select a file to see its versions";
         historyGeneration++;
