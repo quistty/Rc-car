@@ -9,7 +9,6 @@ public sealed record VaultSettings(string Repository, string Git, string Remote,
     public static VaultSettings Default => new("", "git", "origin", ".SLDPRT;.SLDASM;.SLDDRW");
     public string[] LockExtensions => Extensions.Split(';', StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries)
         .Select(e => e.StartsWith('.') ? e : "." + e).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-    public bool Lockable(string p) => LockExtensions.Contains(Path.GetExtension(p), StringComparer.OrdinalIgnoreCase);
 }
 public sealed record LockInfo(string Path, string Owner, string At, bool Mine);
 public sealed record Revision(int Number, string Author, string Date, string Hash, string Path);
@@ -108,6 +107,19 @@ public sealed class GitService(VaultSettings s)
         if(theirs.ValueKind==JsonValueKind.Array) Add(theirs,false);
         return result;
     }
+    public HashSet<string> Folders { get; } = new(StringComparer.Ordinal);
+
+    async Task<HashSet<string>> LockablePaths(IEnumerable<string> paths){
+        var candidates=paths.Where(p=>!Path.GetFileName(p).StartsWith("~$",StringComparison.Ordinal)).ToArray();
+        var result=new HashSet<string>(StringComparer.Ordinal);
+        if(candidates.Length==0)return result;
+        var data=Encoding.UTF8.GetBytes(string.Join('\0',candidates)+"\0");
+        var fields=Split0(Encoding.UTF8.GetString(await Raw(["check-attr","-z","--stdin","lockable"],data)));
+        for(int i=0;i+2<fields.Length;i+=3)
+            if(fields[i+2]=="set")result.Add(fields[i]);
+        return result;
+    }
+
     async Task<string> ObjectAt(string rev,string path) {
         var output=await Run("ls-tree","-z",rev,"--",path);
         var first=Split0(output).FirstOrDefault();
@@ -120,13 +132,19 @@ public sealed class GitService(VaultSettings s)
         var others=Split0(await Run("ls-files","--others","--exclude-standard","-z")).ToHashSet(StringComparer.Ordinal);
         var remote=Split0(await Run("ls-tree","-r","--name-only","-z",Upstream));
         var dirty=Split0(await Run("diff","--name-only","-z","HEAD","--")).ToHashSet(StringComparer.Ordinal);
+        var paths=tracked.Union(others).Union(remote).ToArray();
+        Folders.Clear();
+        foreach(var path in paths){
+            int slash=path.LastIndexOf('/');
+            if(slash>0)Folders.Add(path[..slash]);
+        }
+        var visible=await LockablePaths(paths);
         var list=new List<FileRow>();
-        foreach(var p in tracked.Concat(others).Concat(remote).Distinct(StringComparer.Ordinal).OrderBy(x=>x,StringComparer.OrdinalIgnoreCase)) {
-            if(p.Equals(".gitattributes",StringComparison.Ordinal)||p.Equals(".gitignore",StringComparison.Ordinal)) continue;
+        foreach(var p in visible.OrderBy(x=>x,StringComparer.OrdinalIgnoreCase)){
             var full=Abs(p); var f=new FileInfo(full); var isTracked=tracked.Contains(p);
             var localObj=await ObjectAt("HEAD",p); var remoteObj=await ObjectAt(Upstream,p);
             var current=localObj==remoteObj; var local=localObj==""?0:await Count("HEAD",p); var rv=remoteObj==""?0:await Count(Upstream,p);
-            locks.TryGetValue(p,out var l); bool mine=l?.Mine??false, other=l!=null&&!mine, lockable=s.Lockable(p);
+            locks.TryGetValue(p,out var l); bool mine=l?.Mine??false, other=l!=null&&!mine, lockable=true;
             if(lockable&&isTracked&&f.Exists&&!mine&&!dirty.Contains(p)&&!f.IsReadOnly) { f.IsReadOnly=true; }
             var states=new List<string>(); if(l!=null)states.Add(mine?"By you":"By teammate"); else states.Add(lockable?"Available":"No lock required");
             if(!current) states.Add("Outdated"); if(dirty.Contains(p))states.Add("Modified"); if(others.Contains(p))states.Add("Untracked"); if(!f.Exists)states.Add("Not local");
@@ -149,8 +167,9 @@ public sealed class GitService(VaultSettings s)
         if ((await Run("rev-parse","HEAD")).Trim() != (await Run("rev-parse",Upstream)).Trim())
             throw new InvalidOperationException($"Check Out requires the same commit as {s.Remote}/{Branch}. Get Latest if behind, or publish local commits first.");
         var locks=await Locks();
+        var allowed=await LockablePaths(paths);
         foreach(var p in paths) {
-            if(!s.Lockable(p)) throw new InvalidOperationException($"{p}: this extension does not require a lock.");
+            if(!allowed.Contains(p)) throw new InvalidOperationException($"{p}: this extension does not require a lock.");
             if(!File.Exists(Abs(p))||await ObjectAt("HEAD",p)==""||await ObjectAt("HEAD",p)!=await ObjectAt(Upstream,p)) throw new InvalidOperationException($"{p}: get the latest version first.");
             if(locks.TryGetValue(p,out var l)&&!l.Mine) throw new InvalidOperationException($"{p}: locked by {l.Owner}.");
             var attr=await Run("check-attr","lockable","--",p);
@@ -162,11 +181,12 @@ public sealed class GitService(VaultSettings s)
         await Fetch(); var locks=await Locks();
         foreach(var p in paths) {
             if(locks.TryGetValue(p,out var l)&&!l.Mine)throw new InvalidOperationException($"{p}: locked by another user.");
-            if(s.Lockable(p)) {
+            if((await LockablePaths([p])).Contains(p)) {
                 var attr=await Run("check-attr","lockable","--",p);
                 if(!attr.TrimEnd().EndsWith(": set",StringComparison.Ordinal))throw new InvalidOperationException($"{p}: configure and commit .gitattributes first.");
                 if(await ObjectAt(Upstream,p)!=""&&!locks.ContainsKey(p)) throw new InvalidOperationException($"{p}: check out first.");
             }
+            else throw new InvalidOperationException($"{p}: not lockable.");
             if(await ObjectAt("HEAD",p)!=await ObjectAt(Upstream,p)) {
                 // Retry is allowed below only for unpublished changes on selected paths.
                 if((await Run("rev-list","--count",$"HEAD..{Upstream}")).Trim()!="0") throw new InvalidOperationException("Remote changes exist. Resolve them before checking in.");
@@ -187,7 +207,7 @@ public sealed class GitService(VaultSettings s)
         var changes=Split0(await Run(new[]{"diff","--cached","--name-only","-z","--"}.Concat(paths).ToArray()));
         if(changes.Length>0) await Run(new[]{"commit","-m",string.IsNullOrWhiteSpace(comment)?"Check in "+string.Join(", ",paths.Select(Path.GetFileName)):comment,"--"}.Concat(paths).ToArray());
         await PushBranch();
-        foreach(var p in paths) { if(locks.TryGetValue(p,out var l)&&l.Mine) await Run("lfs","unlock","--remote",s.Remote,"--",p); if(s.Lockable(p)&&File.Exists(Abs(p)))File.SetAttributes(Abs(p),File.GetAttributes(Abs(p))|FileAttributes.ReadOnly); }
+        foreach(var p in paths) { if(locks.TryGetValue(p,out var l)&&l.Mine) await Run("lfs","unlock","--remote",s.Remote,"--",p); if(File.Exists(Abs(p)))File.SetAttributes(Abs(p),File.GetAttributes(Abs(p))|FileAttributes.ReadOnly); }
     }
     public async Task Cancel(string[] paths) {
         await Fetch();var locks=await Locks();
@@ -220,7 +240,7 @@ public sealed class GitService(VaultSettings s)
         if ((await Run("status","--porcelain","--",path)).Length != 0)
             throw new InvalidOperationException("File has local changes. Check in or cancel first.");
         var bytes = await RevisionBytes(revision);
-        if (s.Lockable(path)) await Checkout([path]);
+        await Checkout([path]);
         if ((await Run("status","--porcelain","--",path)).Length != 0)
             throw new InvalidOperationException("File has local changes. Check in or cancel first.");
         var temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
