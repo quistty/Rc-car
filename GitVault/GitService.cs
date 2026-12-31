@@ -13,7 +13,7 @@ public sealed record VaultSettings(string Repository, string Git, string Remote,
 }
 public sealed record LockInfo(string Path, string Owner, string At, bool Mine);
 public sealed record Revision(int Number, string Author, string Date, string Hash, string Path);
-public sealed record FileRow(string Path, string Name, string Status, string Color, string Owner, string LockedAt, string Versions, string Type, string Size, string Modified, bool Exists, bool Tracked, bool Mine, bool Other, bool Lockable, bool RemoteCurrent);
+public sealed record FileRow(string Path, string Name, string Status, string Color, string Owner, string LockedAt, string Versions, string Type, string Size, string Modified, bool Exists, bool Tracked, bool Mine, bool Other, bool Lockable, bool RemoteCurrent, bool IsFolder=false);
 public sealed class GitService(VaultSettings s)
 {
     public VaultSettings Settings => s;

@@ -39,14 +39,14 @@ public partial class MainWindow : Window
         UpdateActions();
     }
     void UpdateActions(){
-        FileActions.IsEnabled=!busy && FilesGrid.SelectedItems.Count>0;
+        FileActions.IsEnabled=!busy && FilesGrid.SelectedItems.Count>0 && FilesGrid.SelectedItems.Cast<FileRow>().All(f=>!f.IsFolder);
         RevisionActions.IsEnabled=!busy && HistoryGrid.SelectedItem is Revision;
         int count=FilesGrid.Items.Count;
         int selected=FilesGrid.SelectedItems.Count;
-        ItemCount.Text=(count==1?"1 file":$"{count} files")+(selected>0?$"   ·   {selected} selected":"");
+        ItemCount.Text=(count==1?"1 item":$"{count} items")+(selected>0?$"   ·   {selected} selected":"");
     }
     GitService Service => git??throw new InvalidOperationException("Save repository settings and refresh the branch.");
-    string[] Selected()=>FilesGrid.SelectedItems.Cast<FileRow>().Select(f=>f.Path).ToArray();
+    string[] Selected()=>FilesGrid.SelectedItems.Cast<FileRow>().Where(f=>!f.IsFolder).Select(f=>f.Path).ToArray();
     string[] RequireSelection(){var a=Selected();if(a.Length==0)throw new InvalidOperationException("Select at least one file.");return a;}
     bool Confirm(string msg)=>MessageBox.Show(this,msg,"GitVault",MessageBoxButton.YesNo,MessageBoxImage.Warning)==MessageBoxResult.Yes;
     async Task Refresh() {
@@ -129,12 +129,14 @@ public partial class MainWindow : Window
     }
     void ShowFiles(){
         var query=Filter.Text.Trim();
-        var files=all.Where(f=>ParentPath(f.Path)==folder &&
-            f.Name.Contains(query,StringComparison.OrdinalIgnoreCase)).ToList();
+        var folders=nodes.Keys.Where(p=>p.Length>0 && ParentPath(p)==folder)
+            .Select(p=>new FileRow(p,Path.GetFileName(p),"","#526273","","","","Folder","","",false,false,false,false,false,false,true));
+        var files=folders.Concat(all.Where(f=>ParentPath(f.Path)==folder))
+            .Where(f=>f.Name.Contains(query,StringComparison.OrdinalIgnoreCase)).ToList();
         FilesGrid.UnselectAll();
         FilesGrid.ItemsSource=files;
         EmptyLabel.Visibility=files.Count==0?Visibility.Visible:Visibility.Collapsed;
-        EmptyLabel.Text=query.Length>0?"No matching files in this folder":"No files here. Choose a subfolder on the left.";
+        EmptyLabel.Text=query.Length>0?"No matching items in this folder":"No files in this folder.";
         HistoryGrid.ItemsSource=null;
         HistoryLabel.Text="Select a file to see its versions";
         historyGeneration++;
@@ -231,7 +233,9 @@ public partial class MainWindow : Window
         await Execute(async()=>{await Service.Cancel(paths);await Refresh();},"Checkout cancelled");
     }
     void Open_Click(object sender,RoutedEventArgs e){
-        if(busy||FilesGrid.SelectedItem is not FileRow f||!f.Exists)return;
+        if(busy||FilesGrid.SelectedItem is not FileRow f)return;
+        if(f.IsFolder){Navigate(f.Path);return;}
+        if(!f.Exists)return;
         try{Process.Start(new ProcessStartInfo(Service.Abs(f.Path)){UseShellExecute=true});}catch(Exception ex){MessageBox.Show(this,ex.Message);}
     }
     async void Files_SelectionChanged(object sender,SelectionChangedEventArgs e){
@@ -239,6 +243,7 @@ public partial class MainWindow : Window
         UpdateActions();
         if(FilesGrid.SelectedItems.Count>1){HistoryLabel.Text="Select one file to see its versions";return;}
         if(busy||FilesGrid.SelectedItem is not FileRow f){HistoryLabel.Text="Select a file";return;}
+        if(f.IsFolder){HistoryLabel.Text="Folder selected";return;}
         HistoryLabel.Text=f.Path;
         try{var history=await Service.History(f.Path);if(generation==historyGeneration){
             HistoryGrid.ItemsSource=history;
